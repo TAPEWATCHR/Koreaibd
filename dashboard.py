@@ -103,9 +103,11 @@ def grade_filter_ui(label, session_key, default=None):
     if session_key not in st.session_state:
         st.session_state[session_key] = list(default)
     st.caption(label)
-    cols = st.columns(len(GRADES) + 1)
-    for i, g in enumerate(GRADES):
-        with cols[i]:
+
+    # 1행: A, B, C
+    cols1 = st.columns(3, gap="small")
+    for i, g in enumerate(["A", "B", "C"]):
+        with cols1[i]:
             sel = g in st.session_state[session_key]
             if st.button(f"{'●' if sel else '○'} {g}", key=f"{session_key}_{g}", use_container_width=True):
                 if sel:
@@ -113,11 +115,24 @@ def grade_filter_ui(label, session_key, default=None):
                 else:
                     st.session_state[session_key].append(g)
                 st.rerun()
-    with cols[-1]:
+
+    # 2행: D, E, 전체
+    cols2 = st.columns(3, gap="small")
+    for i, g in enumerate(["D", "E"]):
+        with cols2[i]:
+            sel = g in st.session_state[session_key]
+            if st.button(f"{'●' if sel else '○'} {g}", key=f"{session_key}_{g}", use_container_width=True):
+                if sel:
+                    st.session_state[session_key].remove(g)
+                else:
+                    st.session_state[session_key].append(g)
+                st.rerun()
+    with cols2[2]:
         all_on = len(st.session_state[session_key]) == len(GRADES)
         if st.button(f"{'●' if all_on else '○'} 전체", key=f"{session_key}_all", use_container_width=True):
             st.session_state[session_key] = [] if all_on else list(GRADES)
             st.rerun()
+
     return st.session_state[session_key]
 
 def sector_filter_ui(all_sectors):
@@ -279,6 +294,11 @@ def run_dashboard():
         [data-testid="stSidebar"] { background-color: #F8F9FA !important; }
         [data-testid="stSidebar"] p, [data-testid="stSidebar"] span, [data-testid="stSidebar"] label {
             color: #1E293B !important; font-size: 13px;
+        }
+        [data-testid="stSidebar"] .stButton > button {
+            padding: 0.25rem 0.35rem !important;
+            font-size: 12px !important;
+            white-space: nowrap !important;
         }
         .stButton > button { background-color: #FFFFFF !important; border: 1px solid #CBD5E1 !important; }
         .overview-panel { background: #2A3143; padding: 1.2rem; border-radius: 8px; color: #FFFFFF !important; }
