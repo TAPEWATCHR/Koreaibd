@@ -232,7 +232,9 @@ def calculate_technical_metrics():
 
     # 공통 시장 기준일(최빈 최근 거래일)에서 7일 이상 뒤처진 종목 제외
     ref_date = pd.Series(last_dates).mode().iloc[0]
-    stale_mask = (ref_date - df_res["last_date"]).dt.days <= 7
+    ref_ts = pd.Timestamp(ref_date)
+    last_ts = pd.to_datetime(df_res["last_date"])
+    stale_mask = (ref_ts - last_ts).dt.days <= 7
     stale_removed = int((~stale_mask).sum())
     if stale_removed > 0:
         print(f"   ⚠️ 기준일({ref_date}) 불일치/오래된 종목 {stale_removed}개 제외")
@@ -242,7 +244,7 @@ def calculate_technical_metrics():
         conn.close()
         return pd.DataFrame()
 
-    snapshot_date_str = ref_date.strftime("%Y-%m-%d")
+    snapshot_date_str = ref_ts.strftime("%Y-%m-%d")
 
     df_res["rs_score"] = (
         pd.qcut(df_res["raw_momentum"].rank(method="average"), q=99, labels=False, duplicates="drop")
