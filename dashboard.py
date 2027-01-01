@@ -62,7 +62,10 @@ def get_market_distribution_data():
     conn.close()
     if not df_market.empty and 'Date' in df_market.columns:
         df_market['Date'] = pd.to_datetime(df_market['Date'])
-        df_market = df_market.sort_values('Date').reset_index(drop=True)
+        if 'index_code' not in df_market.columns:
+            # index_code 컬럼 이전(구버전) DB는 코스닥 단일 지수만 저장돼 있었다
+            df_market['index_code'] = 'KOSDAQ'
+        df_market = df_market.sort_values(['index_code', 'Date']).reset_index(drop=True)
     return df_market
 
 @st.cache_data(ttl=86400)
@@ -323,23 +326,32 @@ def run_dashboard():
             st.header("📊 시장 수급 상태 (오닐 IBD)")
             df_market = get_market_distribution_data()
             if not df_market.empty:
-                recent_25 = df_market.tail(25)
-                total_dist_days = int(recent_25['IsDistribution'].sum())
-                total_acc_days = int(recent_25['IsAccumulation'].sum())
-                
-                if total_dist_days >= 5:
-                    risk_text = "🚨 위험 (고점경계 / 현금확대)"
-                    risk_color = "red"
-                elif total_dist_days >= 3:
-                    risk_text = "⚠️ 경계 (매수신중 / 보유점검)"
-                    risk_color = "orange"
-                else:
-                    risk_text = "✅ 정상 (상승추세 유지)"
-                    risk_color = "green"
-                    
-                st.markdown(f"**시장 상태:** :{risk_color}[{risk_text}]")
-                st.metric("최근 25거래일 분산일(D-Day)", f"{total_dist_days}회", help="4~5회 이상 누적 시 현금 비중 확대 고려")
-                st.metric("최근 25거래일 매집일(A-Day)", f"{total_acc_days}회")
+                idx_labels = {"KOSPI": "코스피", "KOSDAQ": "코스닥"}
+                idx_codes = list(df_market['index_code'].dropna().unique())
+                # 코스피 → 코스닥 순으로 표시 (그 외 코드는 뒤에)
+                idx_order = [c for c in ["KOSPI", "KOSDAQ"] if c in idx_codes] + [c for c in idx_codes if c not in ("KOSPI", "KOSDAQ")]
+                for idx_code in idx_order:
+                    label = idx_labels.get(idx_code, idx_code)
+                    sub_market = df_market[df_market['index_code'] == idx_code].sort_values('Date')
+                    recent_25 = sub_market.tail(25)
+                    total_dist_days = int(recent_25['IsDistribution'].sum())
+                    total_acc_days = int(recent_25['IsAccumulation'].sum())
+                    total_stall_days = int(recent_25['IsStalling'].sum()) if 'IsStalling' in recent_25.columns else 0
+
+                    if total_dist_days >= 5:
+                        risk_text = "🚨 위험 (고점경계 / 현금확대)"
+                        risk_color = "red"
+                    elif total_dist_days >= 3:
+                        risk_text = "⚠️ 경계 (매수신중 / 보유점검)"
+                        risk_color = "orange"
+                    else:
+                        risk_text = "✅ 정상 (상승추세 유지)"
+                        risk_color = "green"
+
+                    st.markdown(f"**{label} 시장 상태:** :{risk_color}[{risk_text}]")
+                    st.metric(f"{label} 최근 25거래일 분산일(D-Day)", f"{total_dist_days}회", help="4~5회 이상 누적 시 현금 비중 확대 고려")
+                    st.metric(f"{label} 최근 25거래일 매집일(A-Day)", f"{total_acc_days}회")
+                    st.caption(f"{label} 스톨링(Stalling) {total_stall_days}회 · 기준일 {recent_25['Date'].iloc[-1].date()}")
             else:
                 st.warning("시장 수급 데이터가 없습니다. `kr_update_data.py`를 실행해주세요.")
             st.divider()

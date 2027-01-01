@@ -30,6 +30,46 @@ if DART_API_KEY:
 # 조용한 실패 방지: 정상 실행 시 약 2,400여 종목이 수집된다. 이보다 지나치게 적으면 실패로 처리한다.
 MIN_EXPECTED_STOCKS = 500
 
+# 시장 수급(매집일/분산일/스톨링) 대상 대표 지수: index_code -> (야후 티커 후보들, 앞에서부터 시도)
+MARKET_INDEX_TARGETS = {
+    "KOSPI": ["^KS11", "KOSPI"],
+    "KOSDAQ": ["^KQ11", "KSQ"],
+}
+
+# my-stock/update_data.py의 market_index_daily와 동일한 컬럼 구성 (PRIMARY KEY: index_code, Date)
+MARKET_INDEX_DAILY_COLUMNS = [
+    "index_code",
+    "Date",
+    "Close",
+    "Volume",
+    "PrevClose",
+    "PrevVolume",
+    "PctChange",
+    "IsAccumulation",
+    "IsDistribution",
+    "IsStalling",
+]
+
+MARKET_INDEX_DAILY_DDL = """
+    CREATE TABLE market_index_daily (
+        index_code TEXT,
+        Date TEXT,
+        Close REAL,
+        Volume REAL,
+        PrevClose REAL,
+        PrevVolume REAL,
+        PctChange REAL,
+        IsAccumulation INTEGER,
+        IsDistribution INTEGER,
+        IsStalling INTEGER,
+        PRIMARY KEY (index_code, Date)
+    )
+"""
+
+# GitHub 파일 100MB 제한으로 푸시가 거부되기 전에 막는 DB 크기 가드 기준 (워크플로 단계와 동일)
+DB_SIZE_WARN_BYTES = 75 * 1024 * 1024
+DB_SIZE_STOP_BYTES = 90 * 1024 * 1024
+
 
 def init_database():
     conn = sqlite3.connect(DB_NAME)
@@ -65,60 +105,171 @@ def init_database():
     conn.close()
 
 
+def _apply_distribution_flags(df_idx: pd.DataFrame) -> pd.DataFrame:
+    """my-stock/update_data.py와 동일한 오닐 IBD 기준으로 매집일/분산일/스톨링을 계산한다.
+
+    - 매집일(IsAccumulation): PctChange >= 0.2  AND Volume > PrevVolume
+    - 분산일(IsDistribution): PctChange <= -0.2 AND Volume > PrevVolume
+    - 스톨링(IsStalling): 0 < PctChange < 0.5 AND Volume > PrevVolume AND 윗꼬리 비율 >= 0.5
+      (윗꼬리 비율 = (High - Close) / (High - Low))
+    """
+    df_idx = df_idx.copy()
+    df_idx["PrevClose"] = df_idx["Close"].shift(1)
+    df_idx["PrevVolume"] = df_idx["Volume"].shift(1)
+    df_idx["PctChange"] = df_idx["Close"].pct_change() * 100
+
+    # 1. 매집일: 지수가 0.2% 이상 상승 AND 거래량 증가
+    df_idx["IsAccumulation"] = (
+        (df_idx["PctChange"] >= 0.2) & (df_idx["Volume"] > df_idx["PrevVolume"])
+    ).astype(int)
+
+    # 2. 분산일: 지수가 0.2% 이상 하락(<= -0.2%) AND 거래량 증가
+    df_idx["IsDistribution"] = (
+        (df_idx["PctChange"] <= -0.2) & (df_idx["Volume"] > df_idx["PrevVolume"])
+    ).astype(int)
+
+    # 3. 스톨링: 소폭 상승(0 < PctChange < 0.5%) + 거래량 증가 + 윗꼬리 비율 50% 이상
+    if "High" in df_idx.columns and "Low" in df_idx.columns:
+        rng = (df_idx["High"] - df_idx["Low"]).replace(0, np.nan)
+        upper_wick_ratio = (df_idx["High"] - df_idx["Close"]) / rng
+        df_idx["IsStalling"] = (
+            (df_idx["PctChange"] > 0)
+            & (df_idx["PctChange"] < 0.5)
+            & (df_idx["Volume"] > df_idx["PrevVolume"])
+            & (upper_wick_ratio >= 0.5)
+        ).fillna(0).astype(int)
+    else:
+        df_idx["IsStalling"] = 0
+
+    return df_idx
+
+
+def _ensure_market_index_daily_table(conn):
+    """market_index_daily를 my-stock과 동일한 스키마(PK: index_code, Date)로 보장한다.
+
+    index_code가 없던 구버전 테이블(코스닥 단일 지수 시절)은 기존 이력을
+    index_code='KOSDAQ'으로 보존하면서 새 스키마로 옮긴다.
+    """
+    exists = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_index_daily'"
+        ).fetchone()
+        is not None
+    )
+    if not exists:
+        conn.execute(MARKET_INDEX_DAILY_DDL)
+        conn.commit()
+        return
+
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(market_index_daily)")]
+    if "index_code" in cols and "IsStalling" in cols:
+        return
+
+    old = pd.read_sql("SELECT * FROM market_index_daily", conn)
+    conn.execute("DROP TABLE market_index_daily")
+    conn.execute(MARKET_INDEX_DAILY_DDL)
+    if not old.empty and "Date" in old.columns and "Close" in old.columns and "Volume" in old.columns:
+        if "index_code" not in old.columns:
+            old["index_code"] = "KOSDAQ"  # 구버전 테이블은 코스닥(^KQ11) 단일 지수만 저장했다
+        else:
+            old["index_code"] = old["index_code"].fillna("KOSDAQ")
+        old["Date"] = pd.to_datetime(old["Date"], errors="coerce")
+        old = old.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+        for col in ("Close", "Volume", "High", "Low"):
+            if col in old.columns:
+                old[col] = pd.to_numeric(old[col], errors="coerce")
+        old = old.dropna(subset=["Close", "Volume"]).reset_index(drop=True)
+        if not old.empty:
+            old = _apply_distribution_flags(old)
+            old["Date"] = old["Date"].dt.strftime("%Y-%m-%d")
+            old = old.drop_duplicates(subset=["index_code", "Date"], keep="last")
+            old[MARKET_INDEX_DAILY_COLUMNS].to_sql("market_index_daily", conn, if_exists="append", index=False)
+        print(f"    ℹ️ market_index_daily 구버전 스키마를 새 스키마로 이전했습니다 ({len(old)}행, index_code=KOSDAQ)")
+    conn.commit()
+
+
 def calculate_market_distribution_days():
-    """📈 [시장 수급 분석] 야후 파이낸스를 통한 코스닥 지수 매집일/분산일 계산 후 DB 저장"""
-    print(" 🚀 [0/4] 시장 지수(코스닥) 매집일/분산일 수급 분석 중...")
-    try:
-        df_idx = yf.download('^KQ11', period="1y", interval="1d", progress=False)
-        if df_idx is None or df_idx.empty:
-            df_idx = yf.download('KSQ', period="1y", interval="1d", progress=False)
+    """📈 [시장 수급 분석] 코스피/코스닥 대표 지수의 매집일/분산일/스톨링 계산 후 DB 저장
 
-        if df_idx is None or df_idx.empty:
-            print(" ⚠️ 코스닥 지수(^KQ11/KSQ) 데이터를 받지 못했습니다. 기존 market_index_daily DB를 그대로 보존합니다.")
-            return
+    판정 기준은 my-stock/update_data.py와 동일하다(_apply_distribution_flags 참고).
+    지수별로 수신에 성공한 경우에만 그 지수의 기존 이력을 새 데이터로 교체하며,
+    수신 실패한 지수의 기존 이력은 지우지 않고 보존한다.
+    """
+    print(" 🚀 [0/4] 시장 지수(코스피/코스닥) 매집일/분산일/스톨링 수급 분석 중...")
+    frames = []
 
-        if isinstance(df_idx.columns, pd.MultiIndex):
-            df_idx.columns = df_idx.columns.get_level_values(0)
+    for index_code, tickers in MARKET_INDEX_TARGETS.items():
+        used_ticker, df_idx = None, None
+        for ticker in tickers:
+            try:
+                cand = yf.download(ticker, period="1y", interval="1d", progress=False)
+            except Exception as e:
+                print(f" ⚠️ {index_code}({ticker}) 지수 수신 오류: {e}")
+                cand = None
+            if cand is not None and not cand.empty:
+                df_idx, used_ticker = cand, ticker
+                break
+            print(f" ⚠️ {index_code}({ticker}) 지수 데이터가 비어 있습니다. 다음 티커로 시도합니다.")
 
-        df_idx = df_idx.reset_index()
-        date_col = "Date" if "Date" in df_idx.columns else df_idx.columns[0]
-        df_idx = df_idx.rename(columns={date_col: "Date"})
-        if "Close" not in df_idx.columns or "Volume" not in df_idx.columns:
-            print(f" ⚠️ 코스닥 지수 응답에 Close/Volume 컬럼이 없습니다 ({list(df_idx.columns)}). 기존 market_index_daily DB를 그대로 보존합니다.")
-            return
+        if df_idx is None:
+            print(f" ⚠️ {index_code} 지수 데이터를 받지 못했습니다. 기존 {index_code} 이력은 그대로 보존합니다.")
+            continue
 
-        # .dt accessor 오류(datetimelike 아님) 방지: 날짜/수치 컬럼을 명시적으로 변환
-        df_idx["Date"] = pd.to_datetime(df_idx["Date"], errors="coerce")
-        df_idx["Close"] = pd.to_numeric(df_idx["Close"], errors="coerce")
-        df_idx["Volume"] = pd.to_numeric(df_idx["Volume"], errors="coerce")
-        df_idx = df_idx.dropna(subset=["Date", "Close", "Volume"]).reset_index(drop=True)
-
-        if df_idx.empty:
-            print(" ⚠️ 코스닥 지수 데이터가 비어 있어 계산을 건너뜁니다. 기존 market_index_daily DB를 그대로 보존합니다.")
-            return
-
-        df_idx['PrevClose'] = df_idx['Close'].shift(1)
-        df_idx['PrevVolume'] = df_idx['Volume'].shift(1)
-        df_idx['PctChange'] = df_idx['Close'].pct_change() * 100
-
-        # 1. 매집일 조건: 지수 상승(> 0) AND 거래량 증가
-        df_idx['IsAccumulation'] = ((df_idx['Close'] > df_idx['PrevClose']) & (df_idx['Volume'] > df_idx['PrevVolume'])).astype(int)
-
-        # 2. 분산일 조건: 지수 하락률 0.2% 이상 AND 거래량 증가
-        df_idx['IsDistribution'] = ((df_idx['PctChange'] <= -0.2) & (df_idx['Volume'] > df_idx['PrevVolume'])).astype(int)
-
-        conn = sqlite3.connect(DB_NAME)
         try:
-            df_idx.to_sql('market_index_daily', conn, if_exists='replace', index=False)
-            conn.commit()
-        finally:
-            conn.close()
-        print(
-            f"    ✅ 시장 지수 매집일/분산일 DB 저장 완료 "
-            f"({len(df_idx)}거래일, 최신 {df_idx['Date'].iloc[-1].date()})"
-        )
+            if isinstance(df_idx.columns, pd.MultiIndex):
+                df_idx = df_idx.copy()
+                df_idx.columns = df_idx.columns.get_level_values(0)
+
+            df_idx = df_idx.reset_index()
+            date_col = "Date" if "Date" in df_idx.columns else df_idx.columns[0]
+            df_idx = df_idx.rename(columns={date_col: "Date"})
+            if "Close" not in df_idx.columns or "Volume" not in df_idx.columns:
+                print(f" ⚠️ {index_code}({used_ticker}) 응답에 Close/Volume 컬럼이 없습니다 ({list(df_idx.columns)}). 기존 이력을 보존합니다.")
+                continue
+
+            # .dt accessor 오류(datetimelike 아님) 방지: 날짜/수치 컬럼을 명시적으로 변환
+            df_idx["Date"] = pd.to_datetime(df_idx["Date"], errors="coerce")
+            for col in ("Close", "Volume", "High", "Low"):
+                if col in df_idx.columns:
+                    df_idx[col] = pd.to_numeric(df_idx[col], errors="coerce")
+            df_idx = df_idx.dropna(subset=["Date", "Close", "Volume"])
+            df_idx = df_idx.sort_values("Date").reset_index(drop=True)
+            if df_idx.empty:
+                print(f" ⚠️ {index_code}({used_ticker}) 지수 데이터가 비어 있어 건너뜁니다. 기존 이력을 보존합니다.")
+                continue
+
+            df_idx = _apply_distribution_flags(df_idx)
+            df_idx["index_code"] = index_code
+            df_idx["Date"] = df_idx["Date"].dt.strftime("%Y-%m-%d")
+            frames.append(df_idx[MARKET_INDEX_DAILY_COLUMNS])
+            print(
+                f"    ✅ {index_code}({used_ticker}) {len(df_idx)}거래일 계산 완료 "
+                f"(최신 {df_idx['Date'].iloc[-1]})"
+            )
+        except Exception as e:
+            print(f" ⚠️ {index_code}({used_ticker}) 수급 계산 중 오류 발생: {e} (기존 이력은 보존됩니다)")
+
+    if not frames:
+        print(" ⚠️ 코스피/코스닥 지수 데이터를 모두 받지 못해 market_index_daily DB를 변경하지 않고 보존합니다.")
+        return
+
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        _ensure_market_index_daily_table(conn)
+        for frame in frames:
+            idx_code = frame["index_code"].iloc[0]
+            conn.execute("DELETE FROM market_index_daily WHERE index_code = ?", (idx_code,))
+            frame.to_sql("market_index_daily", conn, if_exists="append", index=False)
+        conn.commit()
     except Exception as e:
-        print(f" ⚠️ 시장 수급 계산 중 오류 발생: {e} (기존 market_index_daily DB는 보존됩니다)")
+        conn.rollback()
+        print(f" ⚠️ market_index_daily 저장 중 오류 발생: {e} (기존 DB를 보존합니다)")
+        return
+    finally:
+        conn.close()
+
+    saved = ", ".join(f"{f['index_code'].iloc[0]} {len(f)}건" for f in frames)
+    print(f"    ✅ 시장 지수 매집일/분산일/스톨링 DB 저장 완료 ({saved})")
 
 
 def _is_common_stock(name: str, row: pd.Series) -> bool:
@@ -482,6 +633,30 @@ def cleanup_old_history_and_vacuum(keep_days: int = 180):
     )
 
 
+def check_db_size_guard():
+    """커밋·푸시 직전 DB 크기 검사: 75MB 초과 시 경고 로그, 90MB 초과 시 exit(1)로 중단.
+
+    워크플로(.github/workflows/schedule.yml)에도 같은 기준의 크기 검사 단계가 있다
+    (단, GitHub App의 workflows 권한이 없으면 워크플로 파일은 수정할 수 없다).
+    이 함수는 워크플로 단계가 없는 환경에서도 같은 보호를 유지하기 위한 안전장치다.
+    """
+    size_bytes = os.path.getsize(DB_NAME) if os.path.exists(DB_NAME) else 0
+    size_mb = size_bytes / 1024 / 1024
+    print(f"📦 DB 파일 크기 검사: {DB_NAME} {size_mb:.2f}MB")
+    if size_bytes > DB_SIZE_STOP_BYTES:
+        print(
+            f"🚨 DB 파일 크기가 90MB를 초과했습니다 ({size_mb:.2f}MB > 90MB). "
+            "GitHub의 100MB 파일 제한으로 푸시가 거부되기 전에 중단합니다(exit 1). "
+            "rs_history 보존기간/VACUUM 상태를 확인하세요."
+        )
+        sys.exit(1)
+    if size_bytes > DB_SIZE_WARN_BYTES:
+        print(
+            f"⚠️ DB 파일 크기가 75MB를 초과했습니다 ({size_mb:.2f}MB > 75MB). "
+            "100MB 제한에 가까워지고 있습니다."
+        )
+
+
 def main():
     init_database()
     calculate_market_distribution_days()
@@ -501,6 +676,7 @@ def main():
     update_dart_financials(df_metrics)
     apply_smr_grades(df_metrics)
     cleanup_old_history_and_vacuum(keep_days=180)
+    check_db_size_guard()
 
 
 if __name__ == "__main__":
