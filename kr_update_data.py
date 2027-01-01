@@ -4,7 +4,9 @@ import io
 import os
 import re
 import sqlite3
+import sys
 import requests
+import yfinance as yf
 import FinanceDataReader as fdr
 import numpy as np
 import OpenDartReader
@@ -24,6 +26,9 @@ from kr_financials import (
 DART_API_KEY = os.environ.get("DART_API_KEY", "").strip()
 if DART_API_KEY:
     os.environ["DART_API_KEY"] = DART_API_KEY
+
+# 조용한 실패 방지: 정상 실행 시 약 2,400여 종목이 수집된다. 이보다 지나치게 적으면 실패로 처리한다.
+MIN_EXPECTED_STOCKS = 500
 
 
 def init_database():
@@ -58,6 +63,62 @@ def init_database():
     init_financials_table(conn)
     conn.commit()
     conn.close()
+
+
+def calculate_market_distribution_days():
+    """📈 [시장 수급 분석] 야후 파이낸스를 통한 코스닥 지수 매집일/분산일 계산 후 DB 저장"""
+    print(" 🚀 [0/4] 시장 지수(코스닥) 매집일/분산일 수급 분석 중...")
+    try:
+        df_idx = yf.download('^KQ11', period="1y", interval="1d", progress=False)
+        if df_idx is None or df_idx.empty:
+            df_idx = yf.download('KSQ', period="1y", interval="1d", progress=False)
+
+        if df_idx is None or df_idx.empty:
+            print(" ⚠️ 코스닥 지수(^KQ11/KSQ) 데이터를 받지 못했습니다. 기존 market_index_daily DB를 그대로 보존합니다.")
+            return
+
+        if isinstance(df_idx.columns, pd.MultiIndex):
+            df_idx.columns = df_idx.columns.get_level_values(0)
+
+        df_idx = df_idx.reset_index()
+        date_col = "Date" if "Date" in df_idx.columns else df_idx.columns[0]
+        df_idx = df_idx.rename(columns={date_col: "Date"})
+        if "Close" not in df_idx.columns or "Volume" not in df_idx.columns:
+            print(f" ⚠️ 코스닥 지수 응답에 Close/Volume 컬럼이 없습니다 ({list(df_idx.columns)}). 기존 market_index_daily DB를 그대로 보존합니다.")
+            return
+
+        # .dt accessor 오류(datetimelike 아님) 방지: 날짜/수치 컬럼을 명시적으로 변환
+        df_idx["Date"] = pd.to_datetime(df_idx["Date"], errors="coerce")
+        df_idx["Close"] = pd.to_numeric(df_idx["Close"], errors="coerce")
+        df_idx["Volume"] = pd.to_numeric(df_idx["Volume"], errors="coerce")
+        df_idx = df_idx.dropna(subset=["Date", "Close", "Volume"]).reset_index(drop=True)
+
+        if df_idx.empty:
+            print(" ⚠️ 코스닥 지수 데이터가 비어 있어 계산을 건너뜁니다. 기존 market_index_daily DB를 그대로 보존합니다.")
+            return
+
+        df_idx['PrevClose'] = df_idx['Close'].shift(1)
+        df_idx['PrevVolume'] = df_idx['Volume'].shift(1)
+        df_idx['PctChange'] = df_idx['Close'].pct_change() * 100
+
+        # 1. 매집일 조건: 지수 상승(> 0) AND 거래량 증가
+        df_idx['IsAccumulation'] = ((df_idx['Close'] > df_idx['PrevClose']) & (df_idx['Volume'] > df_idx['PrevVolume'])).astype(int)
+
+        # 2. 분산일 조건: 지수 하락률 0.2% 이상 AND 거래량 증가
+        df_idx['IsDistribution'] = ((df_idx['PctChange'] <= -0.2) & (df_idx['Volume'] > df_idx['PrevVolume'])).astype(int)
+
+        conn = sqlite3.connect(DB_NAME)
+        try:
+            df_idx.to_sql('market_index_daily', conn, if_exists='replace', index=False)
+            conn.commit()
+        finally:
+            conn.close()
+        print(
+            f"    ✅ 시장 지수 매집일/분산일 DB 저장 완료 "
+            f"({len(df_idx)}거래일, 최신 {df_idx['Date'].iloc[-1].date()})"
+        )
+    except Exception as e:
+        print(f" ⚠️ 시장 수급 계산 중 오류 발생: {e} (기존 market_index_daily DB는 보존됩니다)")
 
 
 def _is_common_stock(name: str, row: pd.Series) -> bool:
@@ -387,8 +448,60 @@ def apply_smr_grades(df_res: pd.DataFrame) -> pd.DataFrame:
     return df_res
 
 
-if __name__ == "__main__":
+def cleanup_old_history_and_vacuum(keep_days: int = 180):
+    """🧹 DB 100MB 벽 방지: rs_history 보관기간(180일) 초과 이력 삭제 + VACUUM."""
+    print(f"🧹 [DB 정리] rs_history {keep_days}일 초과 이력 삭제 및 VACUUM 시작...")
+    size_before = os.path.getsize(DB_NAME) if os.path.exists(DB_NAME) else 0
+
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        cur = conn.execute(
+            "DELETE FROM rs_history WHERE date < date('now', ?)",
+            (f"-{int(keep_days)} days",),
+        )
+        deleted = cur.rowcount
+        remaining, first_date, latest_date = conn.execute(
+            "SELECT COUNT(*), MIN(date), MAX(date) FROM rs_history"
+        ).fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+
+    # VACUUM은 트랜잭션 밖에서 실행해야 하므로 별도 연결(autocommit)로 수행
+    conn = sqlite3.connect(DB_NAME, isolation_level=None)
+    try:
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+
+    size_after = os.path.getsize(DB_NAME) if os.path.exists(DB_NAME) else 0
+    print(
+        f"🧹 [DB 정리] rs_history {keep_days}일 초과 {deleted}건 삭제 | "
+        f"남은 이력 {remaining}건 ({first_date} ~ {latest_date}) | "
+        f"VACUUM 완료: {size_before / 1024 / 1024:.2f}MB → {size_after / 1024 / 1024:.2f}MB"
+    )
+
+
+def main():
     init_database()
+    calculate_market_distribution_days()
     df_metrics = calculate_technical_metrics()
+
+    # 🚨 조용한 실패 가드: KRX/KIND/시세 차단 등으로 결과가 비거나 비정상적으로 적으면
+    #    성공(exit 0)으로 끝나지 않도록 실패 종료시켜 GitHub Actions가 실패 알림을 보내게 한다.
+    collected = 0 if df_metrics is None else len(df_metrics)
+    if df_metrics is None or df_metrics.empty or collected < MIN_EXPECTED_STOCKS:
+        print(
+            f"🚨 수집 종목이 비정상적으로 적습니다 ({collected}종목 < 최소 기준 {MIN_EXPECTED_STOCKS}종목, "
+            "정상 약 2,400여 종목). KRX/시세 데이터 수신 차단 여부를 확인하세요. "
+            "기존 DB를 푸시하지 않도록 실패(exit 1)로 종료합니다."
+        )
+        sys.exit(1)
+
     update_dart_financials(df_metrics)
     apply_smr_grades(df_metrics)
+    cleanup_old_history_and_vacuum(keep_days=180)
+
+
+if __name__ == "__main__":
+    main()
