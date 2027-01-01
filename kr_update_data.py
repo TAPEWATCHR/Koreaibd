@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import requests
 import yfinance as yf
 import FinanceDataReader as fdr
@@ -70,6 +71,81 @@ MARKET_INDEX_DAILY_DDL = """
 # GitHub 파일 100MB 제한으로 푸시가 거부되기 전에 막는 DB 크기 가드 기준 (워크플로 단계와 동일)
 DB_SIZE_WARN_BYTES = 75 * 1024 * 1024
 DB_SIZE_STOP_BYTES = 90 * 1024 * 1024
+
+# 시세 폴백: fdr(KRX)가 차단될 때 사용하는 네이버 금융 일봉 차트 API
+NAVER_FCHART_URL = (
+    "https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=day&count={count}&requestType=0"
+)
+NAVER_USER_AGENT = "Mozilla/5.0"
+NAVER_FETCH_TIMEOUT = 10
+# fdr.DataReader가 초반에 연속 몇 종목 실패하면 실행 전체를 네이버 폴백으로 전환할지
+FDR_CONSECUTIVE_FAIL_LIMIT = 5
+
+
+def _fetch_naver_chart_xml(ticker: str, count: int = 420, session: requests.Session = None) -> str:
+    """네이버 금융 fchart 일봉 XML을 EUC-KR로 디코딩해 반환한다(일시 오류 시 1회 재시도)."""
+    symbol = str(ticker).strip().zfill(6)
+    url = NAVER_FCHART_URL.format(ticker=symbol, count=int(count))
+    headers = {"User-Agent": NAVER_USER_AGENT}
+    getter = session.get if session is not None else requests.get
+    last_exc = None
+    for attempt in range(2):
+        try:
+            res = getter(url, headers=headers, timeout=NAVER_FETCH_TIMEOUT)
+            res.raise_for_status()
+            return res.content.decode("euc-kr", errors="replace")
+        except Exception as e:
+            last_exc = e
+            if attempt == 0:
+                time.sleep(0.3)
+    raise last_exc
+
+
+def _parse_naver_ohlcv_xml(text: str) -> pd.DataFrame:
+    """`<item data="YYYYMMDD|O|H|L|C|V" />` 목록을 DatetimeIndex OHLCV DataFrame으로 변환한다."""
+    rows = []
+    for item in re.findall(r'<item[^>]*\bdata="([^"]+)"', text or ""):
+        parts = item.strip().split("|")
+        if len(parts) < 6:
+            continue
+        rows.append(parts[:6])
+    cols = ["Open", "High", "Low", "Close", "Volume"]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+
+    df = pd.DataFrame(rows, columns=["Date"] + cols)
+    df["Date"] = pd.to_datetime(df["Date"], format="%Y%m%d", errors="coerce")
+    for col in cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["Date"] + cols)
+    df = df[df["Close"] > 0]
+    df = df.set_index("Date").sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    return df[cols].astype(float)
+
+
+def fetch_naver_ohlcv(
+    ticker: str,
+    start_date=None,
+    end_date=None,
+    count: int = 420,
+    session: requests.Session = None,
+) -> pd.DataFrame:
+    """네이버 금융(fchart) 일봉 OHLCV를 받아 DatetimeIndex 오름차순 DataFrame으로 반환한다.
+
+    - count=420이면 약 1.7년치(240거래일 이상 확보, 기존 start_date=today-480일과 대응).
+    - start_date/end_date는 양끝 포함(inclusive)으로 날짜 범위를 필터링한다.
+    - Close <= 0(비정상/결측) 행은 제외한다.
+    """
+    text = _fetch_naver_chart_xml(ticker, count=count, session=session)
+    df = _parse_naver_ohlcv_xml(text)
+    if df.empty:
+        return df
+    if start_date is not None:
+        df = df[df.index >= pd.Timestamp(start_date)]
+    if end_date is not None:
+        df = df[df.index <= pd.Timestamp(end_date)]
+    return df.sort_index()
 
 
 def init_database():
@@ -599,93 +675,167 @@ def calculate_technical_metrics():
     start_date = today - datetime.timedelta(days=480)
     results = []
     last_dates = []
-    fail_count = 0
+    fail_count = 0  # 시세 수신 예외/폴백 실패
+    skip_count = 0  # 데이터 부족(상장 240영업일 미만)·비정상 값 등 정상 스킵
+
+    # 실행 단위 소스 일관성: 시작은 fdr, 초반 연속 실패 시 실행 전체를 네이버(fchart)로 전환한다.
+    price_source = "fdr"
+    fdr_consecutive_failures = 0
+    fdr_failed_rows = []  # 폴백 전환 시 네이버로 다시 수집할 앞선 실패 종목들
+    naver_session = requests.Session()
+    naver_session.headers.update({"User-Agent": NAVER_USER_AGENT})
+
+    def _history_to_row(ticker, name, sector, df_hist):
+        """시세 DataFrame으로 종목 지표 행(dict)을 만든다. 240거래일 미만이면 None."""
+        if df_hist is None or len(df_hist) < 240:
+            return None
+
+        df_hist = df_hist.sort_index()
+        close = df_hist["Close"].astype(float)
+        volume = df_hist["Volume"].astype(float)
+        if close.isna().iloc[-1] or volume.tail(50).isna().all():
+            return None
+
+        high = df_hist["High"].astype(float) if "High" in df_hist.columns else close
+        low = df_hist["Low"].astype(float) if "Low" in df_hist.columns else close
+        current_price = float(close.iloc[-1])
+        last_dt = pd.to_datetime(df_hist.index[-1]).date()
+
+        ret_1m = (current_price / float(close.iloc[-20])) - 1.0
+        ret_3m = (current_price / float(close.iloc[-60])) - 1.0
+        ret_6m = (current_price / float(close.iloc[-120])) - 1.0
+        ret_12m = (current_price / float(close.iloc[-240])) - 1.0
+        weighted_momentum = (ret_1m * 0.35) + (ret_3m * 0.25) + (ret_6m * 0.20) + (ret_12m * 0.20)
+
+        # 일별 거래대금 기준 50일 평균 (ADV50)
+        daily_value = close * volume
+        adv_50_val = float(daily_value.tail(50).mean())
+
+        vol_avg50 = volume.rolling(50).mean()
+        df_ad = pd.DataFrame({"Close": close, "Volume": volume, "AvgVol": vol_avg50}).tail(50).copy()
+        df_ad["PrevClose"] = df_ad["Close"].shift(1)
+        df_ad = df_ad.dropna()
+
+        df_ad["ExcessVol"] = (df_ad["Volume"] - df_ad["AvgVol"]).clip(lower=0.0)
+        accum_vol = df_ad.loc[df_ad["Close"] > df_ad["PrevClose"], "ExcessVol"].sum()
+        dist_vol = df_ad.loc[df_ad["Close"] < df_ad["PrevClose"], "ExcessVol"].sum()
+        ad_ratio = float(accum_vol / (accum_vol + dist_vol + 1e-5))
+
+        # M10 + 미너비니 Trend Template + VCP 수축 지표
+        ma_50 = float(close.tail(50).mean())
+        ma_150 = float(close.tail(150).mean()) if len(close) >= 150 else np.nan
+        ma_200 = float(close.tail(200).mean()) if len(close) >= 200 else np.nan
+        ma_200_series = close.rolling(200).mean()
+        ma_200_up = 0
+        if len(close) >= 221:
+            prev_ma_200 = ma_200_series.iloc[-22]
+            if pd.notna(ma_200) and pd.notna(prev_ma_200):
+                ma_200_up = int(float(ma_200) > float(prev_ma_200))
+        high_52w = float(high.tail(252).max()) if len(high) >= 252 else np.nan
+        low_52w = float(low.tail(252).min()) if len(low) >= 252 else np.nan
+        atr_ratio = compute_atr_ratio(high, low, close)
+        vol_dry_ratio = compute_volume_dry_ratio(volume)
+
+        return {
+            "symbol": ticker,
+            "name": name,
+            "price": current_price,
+            "raw_momentum": weighted_momentum,
+            "ad_ratio": ad_ratio,
+            "adv_50": adv_50_val,
+            "industry": sector,
+            "last_date": last_dt,
+            "price_date": last_dt.strftime("%Y-%m-%d"),
+            "history_len": int(len(df_hist)),
+            "ma_50": ma_50,
+            "ma_150": ma_150,
+            "ma_200": ma_200,
+            "ma_200_up": ma_200_up,
+            "high_52w": high_52w,
+            "low_52w": low_52w,
+            "atr_ratio": atr_ratio,
+            "vol_dry_ratio": vol_dry_ratio,
+        }
+
+    def _collect(ticker, name, sector, df_hist):
+        nonlocal fail_count, skip_count
+        try:
+            out_row = _history_to_row(ticker, name, sector, df_hist)
+        except Exception:
+            fail_count += 1
+            return
+        if out_row is None:
+            skip_count += 1
+            return
+        results.append(out_row)
+        last_dates.append(out_row["last_date"])
 
     for _, row in df_krx.iterrows():
         ticker = row[t_col]
         name = row[n_col]
         sector = row["Sector"]
 
-        try:
-            df_hist = fdr.DataReader(ticker, start=start_date, end=today)
-            if df_hist is None or len(df_hist) < 240:
+        if price_source == "fdr":
+            try:
+                df_hist = fdr.DataReader(ticker, start=start_date, end=today)
+            except Exception:
+                df_hist = None
+
+            if df_hist is None or len(df_hist) == 0:
+                fdr_consecutive_failures += 1
+                fdr_failed_rows.append((ticker, name, sector))
+                # results가 아직 0건인 초반에 연속 5회 실패하면 18분을 버리지 않고 즉시 폴백 전환
+                if not results and fdr_consecutive_failures >= FDR_CONSECUTIVE_FAIL_LIMIT:
+                    print(
+                        "⚠️ fdr(KRX) 시세 수신 차단 감지(연속 5종목 실패) → "
+                        "네이버 금융(fchart) 폴백으로 전환합니다."
+                    )
+                    price_source = "naver"
+                    # 전환 전에 실패했던 앞선 종목들도 네이버로 다시 수집해 누락 없이 반영
+                    for prev_ticker, prev_name, prev_sector in fdr_failed_rows:
+                        try:
+                            prev_hist = fetch_naver_ohlcv(
+                                prev_ticker,
+                                start_date=start_date,
+                                end_date=today,
+                                session=naver_session,
+                            )
+                        except Exception:
+                            fail_count += 1
+                            continue
+                        _collect(prev_ticker, prev_name, prev_sector, prev_hist)
+                    fdr_failed_rows = []
+                    fdr_consecutive_failures = 0
+                continue
+            # 이번 종목은 fdr에서 정상 수신 → 연속 실패 카운터 초기화
+            fdr_consecutive_failures = 0
+            fdr_failed_rows = []
+        else:
+            try:
+                df_hist = fetch_naver_ohlcv(
+                    ticker,
+                    start_date=start_date,
+                    end_date=today,
+                    session=naver_session,
+                )
+            except Exception:
+                fail_count += 1
                 continue
 
-            df_hist = df_hist.sort_index()
-            close = df_hist["Close"].astype(float)
-            volume = df_hist["Volume"].astype(float)
-            if close.isna().iloc[-1] or volume.tail(50).isna().all():
-                continue
+        _collect(ticker, name, sector, df_hist)
 
-            high = df_hist["High"].astype(float) if "High" in df_hist.columns else close
-            low = df_hist["Low"].astype(float) if "Low" in df_hist.columns else close
-            current_price = float(close.iloc[-1])
-            last_dt = pd.to_datetime(df_hist.index[-1]).date()
-            last_dates.append(last_dt)
-
-            ret_1m = (current_price / float(close.iloc[-20])) - 1.0
-            ret_3m = (current_price / float(close.iloc[-60])) - 1.0
-            ret_6m = (current_price / float(close.iloc[-120])) - 1.0
-            ret_12m = (current_price / float(close.iloc[-240])) - 1.0
-            weighted_momentum = (ret_1m * 0.35) + (ret_3m * 0.25) + (ret_6m * 0.20) + (ret_12m * 0.20)
-
-            # 일별 거래대금 기준 50일 평균 (ADV50)
-            daily_value = close * volume
-            adv_50_val = float(daily_value.tail(50).mean())
-
-            vol_avg50 = volume.rolling(50).mean()
-            df_ad = pd.DataFrame({"Close": close, "Volume": volume, "AvgVol": vol_avg50}).tail(50).copy()
-            df_ad["PrevClose"] = df_ad["Close"].shift(1)
-            df_ad = df_ad.dropna()
-
-            df_ad["ExcessVol"] = (df_ad["Volume"] - df_ad["AvgVol"]).clip(lower=0.0)
-            accum_vol = df_ad.loc[df_ad["Close"] > df_ad["PrevClose"], "ExcessVol"].sum()
-            dist_vol = df_ad.loc[df_ad["Close"] < df_ad["PrevClose"], "ExcessVol"].sum()
-            ad_ratio = float(accum_vol / (accum_vol + dist_vol + 1e-5))
-
-            # M10 + 미너비니 Trend Template + VCP 수축 지표
-            ma_50 = float(close.tail(50).mean())
-            ma_150 = float(close.tail(150).mean()) if len(close) >= 150 else np.nan
-            ma_200 = float(close.tail(200).mean()) if len(close) >= 200 else np.nan
-            ma_200_series = close.rolling(200).mean()
-            ma_200_up = 0
-            if len(close) >= 221:
-                prev_ma_200 = ma_200_series.iloc[-22]
-                if pd.notna(ma_200) and pd.notna(prev_ma_200):
-                    ma_200_up = int(float(ma_200) > float(prev_ma_200))
-            high_52w = float(high.tail(252).max()) if len(high) >= 252 else np.nan
-            low_52w = float(low.tail(252).min()) if len(low) >= 252 else np.nan
-            atr_ratio = compute_atr_ratio(high, low, close)
-            vol_dry_ratio = compute_volume_dry_ratio(volume)
-
-            results.append(
-                {
-                    "symbol": ticker,
-                    "name": name,
-                    "price": current_price,
-                    "raw_momentum": weighted_momentum,
-                    "ad_ratio": ad_ratio,
-                    "adv_50": adv_50_val,
-                    "industry": sector,
-                    "last_date": last_dt,
-                    "price_date": last_dt.strftime("%Y-%m-%d"),
-                    "history_len": int(len(df_hist)),
-                    "ma_50": ma_50,
-                    "ma_150": ma_150,
-                    "ma_200": ma_200,
-                    "ma_200_up": ma_200_up,
-                    "high_52w": high_52w,
-                    "low_52w": low_52w,
-                    "atr_ratio": atr_ratio,
-                    "vol_dry_ratio": vol_dry_ratio,
-                }
-            )
-        except Exception:
-            fail_count += 1
-            continue
+    naver_session.close()
+    source_label = "네이버(fchart) 폴백" if price_source == "naver" else "KRX/FDR"
+    print(
+        f"✅ [1/4] 시세 수집 완료 | 시세 소스: {source_label} | 수집 {len(results)}종목 | "
+        f"실패 {fail_count}건 | 스킵 {skip_count}건"
+    )
 
     if not results:
-        print("🚨 연산 가능한 종목 데이터가 존재하지 않습니다.")
+        print(
+            f"🚨 연산 가능한 종목 데이터가 존재하지 않습니다. "
+            f"(시세 소스: {source_label}, 실패 {fail_count}건, 스킵 {skip_count}건)"
+        )
         conn.close()
         return pd.DataFrame()
 
@@ -703,6 +853,10 @@ def calculate_technical_metrics():
     df_res = df_res[fresh_window_mask].copy()
 
     if df_res.empty:
+        print(
+            f"🚨 기준일 필터 후 남은 종목이 없습니다. "
+            f"(시세 소스: {source_label}, 수집 {len(results)}종목, 실패 {fail_count}건, 스킵 {skip_count}건)"
+        )
         conn.close()
         return pd.DataFrame()
 
@@ -722,8 +876,8 @@ def calculate_technical_metrics():
     conn.close()
 
     print(
-        f"✅ [2/4] 기술적 지표 저장 완료 ({snapshot_date_str}): "
-        f"{len(df_res)}종목 (date_ok={int(df_res['date_ok'].sum())}, 스킵/오류 {fail_count}건)"
+        f"✅ [2/4] 기술적 지표 저장 완료 ({snapshot_date_str}) | 시세 소스: {source_label} | "
+        f"수집 {len(df_res)}종목 (date_ok={int(df_res['date_ok'].sum())}, 실패 {fail_count}건, 스킵 {skip_count}건)"
     )
     return df_res
 

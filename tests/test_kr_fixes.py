@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -639,3 +640,262 @@ def test_ftd_only_within_recent_25_sessions():
     res2 = mr.detect_follow_through_day(df2, lookback=25, min_day=4, min_pct=1.5)
     assert res2["detected"] is True
     assert res2["date"] == df2.loc[33, "Date"]
+
+
+# ---------------- 네이버 금융(fchart) 폴백 ----------------
+class _FakeNaverResp:
+    def __init__(self, content: bytes, ok: bool = True):
+        self.content = content
+        self.ok = ok
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError("HTTP error")
+
+
+def _naver_xml(rows, symbol="005930", name="삼성전자"):
+    items = "\n".join(f'<item data="{r}" />' for r in rows)
+    xml = (
+        '<?xml version="1.0" encoding="EUC-KR" ?>\n'
+        f'<protocol><chartdata symbol="{symbol}" name="{name}" count="{len(rows)}" '
+        'timeframe="day" precision="0" origintime="19900103">\n'
+        f"{items}\n</chartdata></protocol>"
+    )
+    return xml.encode("euc-kr")
+
+
+def test_fetch_naver_ohlcv_parses_euckr_xml_sorts_and_filters_dates(monkeypatch):
+    rows = [
+        "20261230|177300|177600|175100|176500|10969439",
+        "20261228|180800|182600|178500|179100|19618779",
+        "20261229|179000|181800|178300|180400|14275270",
+        "20261226|100|100|100|0|100",  # Close <= 0 -> 제외
+    ]
+    xml = _naver_xml(rows)
+    captured = {}
+
+    def fake_get(url, headers=None, timeout=None, **kwargs):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        return _FakeNaverResp(xml)
+
+    monkeypatch.setattr(ru.requests, "get", fake_get)
+
+    df = ru.fetch_naver_ohlcv("5930", count=420)
+    assert "symbol=005930" in captured["url"]
+    assert "timeframe=day" in captured["url"]
+    assert "count=420" in captured["url"]
+    assert captured["headers"]["User-Agent"] == "Mozilla/5.0"
+    assert captured["timeout"] == 10
+
+    assert isinstance(df.index, pd.DatetimeIndex)
+    assert df.index.is_monotonic_increasing
+    assert list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]
+    for col in df.columns:
+        assert df[col].dtype == float
+    # 오름차순 정렬 + Close<=0 행 제외
+    assert list(df.index.strftime("%Y-%m-%d")) == ["2026-12-28", "2026-12-29", "2026-12-30"]
+    assert df.loc["2026-12-29", "Open"] == pytest.approx(179000.0)
+    assert df.loc["2026-12-29", "High"] == pytest.approx(181800.0)
+    assert df.loc["2026-12-29", "Low"] == pytest.approx(178300.0)
+    assert df.loc["2026-12-29", "Close"] == pytest.approx(180400.0)
+    assert df.loc["2026-12-29", "Volume"] == pytest.approx(14275270.0)
+
+    # start_date/end_date 양끝 포함 필터
+    df_day = ru.fetch_naver_ohlcv(
+        "005930",
+        start_date=datetime.date(2026, 12, 29),
+        end_date=datetime.date(2026, 12, 29),
+    )
+    assert list(df_day.index.strftime("%Y-%m-%d")) == ["2026-12-29"]
+    df_range = ru.fetch_naver_ohlcv("005930", start_date="2026-12-28", end_date="2026-12-29")
+    assert list(df_range.index.strftime("%Y-%m-%d")) == ["2026-12-28", "2026-12-29"]
+
+
+def test_fetch_naver_ohlcv_retries_once_and_raises_after_two_failures(monkeypatch):
+    xml = _naver_xml(["20261230|177300|177600|175100|176500|10969439"])
+    calls = {"n": 0}
+
+    def flaky_get(url, headers=None, timeout=None, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FakeNaverResp(xml, ok=False)  # 첫 시도 HTTP 오류 -> 1회 재시도
+        return _FakeNaverResp(xml)
+
+    monkeypatch.setattr(ru.requests, "get", flaky_get)
+    monkeypatch.setattr(ru.time, "sleep", lambda *_: None)
+    df = ru.fetch_naver_ohlcv("005930")
+    assert calls["n"] == 2
+    assert list(df.index.strftime("%Y-%m-%d")) == ["2026-12-30"]
+    assert df["Close"].iloc[0] == pytest.approx(176500.0)
+
+    # 두 번 모두 실패하면 예외
+    def always_fail(*a, **k):
+        raise requests.exceptions.ConnectionError("down")
+
+    monkeypatch.setattr(ru.requests, "get", always_fail)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        ru.fetch_naver_ohlcv("005930")
+
+
+def test_fetch_naver_ohlcv_empty_items_returns_empty_frame(monkeypatch):
+    empty_xml = '<?xml version="1.0" encoding="EUC-KR" ?><protocol><chartdata symbol="000001"></chartdata></protocol>'.encode("euc-kr")
+    monkeypatch.setattr(ru.requests, "get", lambda *a, **k: _FakeNaverResp(empty_xml))
+    df = ru.fetch_naver_ohlcv("000001")
+    assert df.empty
+    assert list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]
+
+
+def _naver_history(end="2026-12-30", periods=300, base_start=80.0, base_end=140.0):
+    dates = pd.bdate_range(end=end, periods=periods)
+    base = np.linspace(base_start, base_end, periods)
+    return pd.DataFrame(
+        {
+            "Open": base,
+            "High": base + 3.0,
+            "Low": base - 3.0,
+            "Close": base,
+            "Volume": np.full(periods, 1000.0),
+        },
+        index=dates,
+    )
+
+
+class _FakeSession:
+    def __init__(self):
+        self.headers = {}
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def _prep_metrics_env(tmp_path, monkeypatch, codes):
+    db_path = tmp_path / "kr_test.db"
+    monkeypatch.setattr(ru, "DB_NAME", str(db_path))
+    ru.init_database()
+    krx = pd.DataFrame(
+        [{"Code": c, "Name": f"종목{i}", "Market": "KOSPI"} for i, c in enumerate(codes)]
+    )
+    monkeypatch.setattr(ru.fdr, "StockListing", lambda *a, **k: krx.copy())
+    # KIND/업종 요청 차단
+    monkeypatch.setattr(
+        ru.requests, "get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("blocked"))
+    )
+    sessions = []
+
+    def make_session(*a, **k):
+        s = _FakeSession()
+        sessions.append(s)
+        return s
+
+    monkeypatch.setattr(ru.requests, "Session", make_session)
+    return db_path, sessions
+
+
+def test_naver_fallback_after_5_consecutive_fdr_failures(tmp_path, monkeypatch, capsys):
+    codes = [f"{i:06d}" for i in range(1, 8)]  # 7종목
+    db_path, sessions = _prep_metrics_env(tmp_path, monkeypatch, codes)
+
+    fdr_calls = []
+
+    def failing_fdr(ticker, start=None, end=None):
+        fdr_calls.append(ticker)
+        return pd.DataFrame()  # KRX 차단 시 빈 응답
+
+    monkeypatch.setattr(ru.fdr, "DataReader", failing_fdr)
+
+    naver_calls = []
+    hist = _naver_history()
+
+    def fake_naver(ticker, start_date=None, end_date=None, count=420, session=None):
+        naver_calls.append(ticker)
+        return hist.copy()
+
+    monkeypatch.setattr(ru, "fetch_naver_ohlcv", fake_naver)
+
+    out = ru.calculate_technical_metrics()
+    printed = capsys.readouterr().out
+
+    assert (
+        "⚠️ fdr(KRX) 시세 수신 차단 감지(연속 5종목 실패) → "
+        "네이버 금융(fchart) 폴백으로 전환합니다."
+    ) in printed
+    assert "시세 소스: 네이버(fchart) 폴백" in printed
+    # 전환 전 5종목에서만 fdr 호출, 이후에는 호출하지 않음
+    assert fdr_calls == codes[:5]
+    # 전환 시 앞선 5종목 재수집 + 이후 2종목 = 7종목 모두 네이버로 수집(소스 혼용 없음)
+    assert naver_calls == codes
+    assert sorted(out["symbol"].tolist()) == codes
+    # 전 종목이 네이버 데이터(마지막 close=140)로 계산됨
+    assert out["price"].tolist() == pytest.approx([140.0] * 7)
+
+    conn = sqlite3.connect(str(db_path))
+    stored = {r[0] for r in conn.execute("SELECT symbol FROM repo_results")}
+    conn.close()
+    assert stored == set(codes)
+    # 세션 재사용 + 종료
+    assert len(sessions) == 1 and sessions[0].closed is True
+
+
+def test_no_naver_fallback_when_fdr_failures_below_threshold(tmp_path, monkeypatch, capsys):
+    codes = [f"{i:06d}" for i in range(1, 8)]
+    db_path, _ = _prep_metrics_env(tmp_path, monkeypatch, codes)
+    hist = _naver_history()
+
+    fdr_calls = []
+
+    def sometimes_fdr(ticker, start=None, end=None):
+        fdr_calls.append(ticker)
+        if ticker in codes[:4]:  # 4연속 실패 -> 전환 기준(5) 미만
+            return pd.DataFrame()
+        return hist.copy()
+
+    monkeypatch.setattr(ru.fdr, "DataReader", sometimes_fdr)
+    naver_calls = []
+    monkeypatch.setattr(
+        ru,
+        "fetch_naver_ohlcv",
+        lambda *a, **k: naver_calls.append(a[0]) or hist.copy(),
+    )
+
+    out = ru.calculate_technical_metrics()
+    printed = capsys.readouterr().out
+
+    assert "폴백으로 전환" not in printed
+    assert "시세 소스: KRX/FDR" in printed
+    assert fdr_calls == codes
+    assert naver_calls == []
+    assert sorted(out["symbol"].tolist()) == codes[4:]
+
+
+def test_no_naver_fallback_after_results_already_collected(tmp_path, monkeypatch, capsys):
+    codes = [f"{i:06d}" for i in range(1, 8)]
+    db_path, _ = _prep_metrics_env(tmp_path, monkeypatch, codes)
+    hist = _naver_history()
+
+    fdr_calls = []
+
+    def later_failing_fdr(ticker, start=None, end=None):
+        fdr_calls.append(ticker)
+        if ticker == codes[0] or ticker == codes[-1]:
+            return hist.copy()
+        return pd.DataFrame()  # 결과가 이미 있는 뒤에 5연속 실패해도 전환하지 않음
+
+    monkeypatch.setattr(ru.fdr, "DataReader", later_failing_fdr)
+    naver_calls = []
+    monkeypatch.setattr(
+        ru,
+        "fetch_naver_ohlcv",
+        lambda *a, **k: naver_calls.append(a[0]) or hist.copy(),
+    )
+
+    out = ru.calculate_technical_metrics()
+    printed = capsys.readouterr().out
+
+    assert "폴백으로 전환" not in printed
+    assert "시세 소스: KRX/FDR" in printed
+    assert fdr_calls == codes
+    assert naver_calls == []
+    assert sorted(out["symbol"].tolist()) == [codes[0], codes[-1]]
