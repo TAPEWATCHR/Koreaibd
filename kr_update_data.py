@@ -19,6 +19,7 @@ from kr_financials import (
     get_dart_api_key,
     init_financials_table,
     needs_financial_update,
+    select_rotation_targets,
     sync_symbol_financials,
     update_fetch_meta,
 )
@@ -85,7 +86,20 @@ def init_database():
             smr_grade TEXT,
             ad_grade TEXT,
             adv_50 REAL,
-            industry TEXT
+            industry TEXT,
+            price_date TEXT,
+            date_ok INTEGER,
+            ma_50 REAL,
+            ma_150 REAL,
+            ma_200 REAL,
+            ma_200_up INTEGER,
+            high_52w REAL,
+            low_52w REAL,
+            tt_score INTEGER,
+            tt_pass INTEGER,
+            atr_ratio REAL,
+            vol_dry_ratio REAL,
+            vcp_ready INTEGER
         )
         """
     )
@@ -304,10 +318,31 @@ def _is_common_stock(name: str, row: pd.Series) -> bool:
     return True
 
 
+def _pct_to_1_99(pct):
+    """백분위(0~1)를 미국과 동일한 1~99 점수로 매핑 (최고점 99)."""
+    if isinstance(pct, pd.Series):
+        return np.clip((pct * 98 + 1).round(), 1, 99).astype(int)
+    return int(np.clip(round(float(pct) * 98 + 1), 1, 99))
+
+
 def _compute_industry_rs_scores(df_res: pd.DataFrame, min_stocks: int = 5) -> pd.Series:
-    """업종 단위로 평균 RS를 계산한 뒤 1~99 점수로 변환해 종목에 매핑."""
+    """업종 단위로 평균 RS를 계산한 뒤 1~99 점수로 변환해 종목에 매핑.
+
+    - date_ok == 1 (정확한 기준일) 종목만 집계한다.
+    - 5종목 미만 업종은 가짜 중앙값을 넣지 않고 np.nan 처리한다(미국과 동일).
+    """
+    out = pd.Series(np.nan, index=df_res.index, dtype=float)
+    if df_res.empty or "rs_score" not in df_res.columns:
+        return out
+    work = df_res
+    if "date_ok" in df_res.columns:
+        work = df_res[df_res["date_ok"] == 1]
+    work = work[work["rs_score"].notna()]
+    if work.empty:
+        return out
+
     stats = (
-        df_res.groupby("industry", dropna=False)
+        work.groupby("industry", dropna=False)
         .agg(
             mean_rs=("rs_score", "mean"),
             stock_count=("symbol", "count"),
@@ -315,17 +350,204 @@ def _compute_industry_rs_scores(df_res: pd.DataFrame, min_stocks: int = 5) -> pd
     )
     valid = stats[stats["stock_count"] >= min_stocks].copy()
     if valid.empty:
-        valid = stats.copy()
+        return out
 
-    # 동률 평균 순위 기반 1~99 스케일링
+    # 동률 평균 순위 기반 1~99 스케일링 (최고점 99)
     ranks = valid["mean_rs"].rank(pct=True, method="average")
-    scores = (ranks * 98).round().astype(int).clip(1, 99)
+    scores = _pct_to_1_99(ranks)
     score_map = scores.to_dict()
+    out.loc[work.index] = work["industry"].map(score_map)
+    return out
 
-    # 소수 종목 업종은 전체 중앙값(50) 또는 인접 평균으로 보완
-    fallback_score = int(scores.median()) if len(scores) > 0 else 50
-    mapped = df_res["industry"].map(lambda ind: score_map.get(ind, fallback_score))
-    return mapped.astype(int)
+
+def compute_atr_ratio(high, low, close, short_window: int = 10, long_window: int = 50) -> float:
+    """최근 short일 일평균 True Range ÷ 최근 long일 일평균 True Range (0나누기 방어)."""
+    high = pd.to_numeric(pd.Series(high), errors="coerce").reset_index(drop=True)
+    low = pd.to_numeric(pd.Series(low), errors="coerce").reset_index(drop=True)
+    close = pd.to_numeric(pd.Series(close), errors="coerce").reset_index(drop=True)
+    n = len(close)
+    if n < long_window or n == 0:
+        return np.nan
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            (high - low).abs(),
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1, skipna=True)
+    atr_short = tr.tail(short_window).mean()
+    atr_long = tr.tail(long_window).mean()
+    if pd.isna(atr_short) or pd.isna(atr_long) or float(atr_long) <= 0:
+        return np.nan
+    return float(atr_short / atr_long)
+
+
+def compute_volume_dry_ratio(volume, short_window: int = 10, long_window: int = 50) -> float:
+    """최근 short일 평균 거래량 ÷ 최근 long일 평균 거래량 (0나누기 방어)."""
+    vol = pd.to_numeric(pd.Series(volume), errors="coerce").reset_index(drop=True)
+    if len(vol) < long_window or len(vol) == 0:
+        return np.nan
+    short_avg = vol.tail(short_window).mean()
+    long_avg = vol.tail(long_window).mean()
+    if pd.isna(short_avg) or pd.isna(long_avg) or float(long_avg) <= 0:
+        return np.nan
+    return float(short_avg / long_avg)
+
+
+def compute_trend_template(
+    close,
+    ma_50,
+    ma_150,
+    ma_200,
+    ma_200_up,
+    high_52w,
+    low_52w,
+    rs_score,
+    history_len=252,
+):
+    """미너비니 Trend Template 7조건 + RS>=70(8조건) -> (tt_score, tt_pass)."""
+    vals = [close, ma_50, ma_150, ma_200, high_52w, low_52w]
+    if history_len is None or int(history_len) < 252:
+        return 0, 0
+    if any(v is None or pd.isna(v) for v in vals):
+        return 0, 0
+    close = float(close)
+    ma_50 = float(ma_50)
+    ma_150 = float(ma_150)
+    ma_200 = float(ma_200)
+    high_52w = float(high_52w)
+    low_52w = float(low_52w)
+    up = 1 if (ma_200_up is not None and not pd.isna(ma_200_up) and int(ma_200_up) == 1) else 0
+
+    conditions = [
+        close > ma_150 and close > ma_200,
+        ma_150 > ma_200,
+        up == 1,
+        ma_50 > ma_150 and ma_50 > ma_200,
+        close > ma_50,
+        close >= low_52w * 1.30,
+        close >= high_52w * 0.75,
+    ]
+    tt_score = int(sum(bool(c) for c in conditions))
+    rs_ok = rs_score is not None and not pd.isna(rs_score) and float(rs_score) >= 70
+    tt_pass = int(tt_score == 7 and rs_ok)
+    return tt_score, tt_pass
+
+
+def compute_vcp_ready(tt_pass, atr_ratio, vol_dry_ratio, close, high_52w) -> int:
+    """TT 통과 + ATR 수축/거래량 마름 + 52주 고가 -20% 이내 -> VCP 후보."""
+    if int(tt_pass or 0) != 1:
+        return 0
+    vals = [atr_ratio, vol_dry_ratio, close, high_52w]
+    if any(v is None or pd.isna(v) for v in vals):
+        return 0
+    close = float(close)
+    return int(
+        float(atr_ratio) <= 0.85
+        and float(vol_dry_ratio) <= 0.85
+        and close >= float(high_52w) * 0.80
+    )
+
+
+def apply_cross_sectional_scores(df_res: pd.DataFrame, snapshot_date_str: str) -> pd.DataFrame:
+    """기준일 일치(date_ok) 종목만 백분위·RS 이력에 반영하고 TT/VCP를 계산한다."""
+    df = df_res.copy()
+    if "price_date" not in df.columns:
+        df["price_date"] = pd.to_datetime(df["last_date"]).dt.strftime("%Y-%m-%d")
+    df["date_ok"] = (df["price_date"].astype(str) == str(snapshot_date_str)).astype(int)
+    ok = df["date_ok"] == 1
+
+    df["rs_score"] = np.nan
+    rs_mask = ok & df["raw_momentum"].notna()
+    if rs_mask.any():
+        pct_rs = df.loc[rs_mask, "raw_momentum"].rank(pct=True, method="average")
+        df.loc[rs_mask, "rs_score"] = _pct_to_1_99(pct_rs)
+
+    df["ad_grade"] = "N/A"
+    ad_mask = ok & df["ad_ratio"].notna()
+    if ad_mask.any():
+        pct_ad = df.loc[ad_mask, "ad_ratio"].rank(pct=True, method="average")
+        ad_idx = (pct_ad * 4.9999).astype(int).clip(0, 4)
+        ad_labels = ["E", "D", "C", "B", "A"]
+        df.loc[ad_mask, "ad_grade"] = ad_idx.map(lambda i: ad_labels[int(i)])
+
+    df["industry_rs_score"] = _compute_industry_rs_scores(df, min_stocks=5)
+
+    tt_scores, tt_passes, vcp_flags = [], [], []
+    for _, row in df.iterrows():
+        tt_score, tt_pass = compute_trend_template(
+            row.get("price"),
+            row.get("ma_50"),
+            row.get("ma_150"),
+            row.get("ma_200"),
+            row.get("ma_200_up"),
+            row.get("high_52w"),
+            row.get("low_52w"),
+            row.get("rs_score"),
+            history_len=row.get("history_len", 252),
+        )
+        tt_scores.append(tt_score)
+        tt_passes.append(tt_pass)
+        vcp_flags.append(
+            compute_vcp_ready(
+                tt_pass,
+                row.get("atr_ratio"),
+                row.get("vol_dry_ratio"),
+                row.get("price"),
+                row.get("high_52w"),
+            )
+        )
+    df["tt_score"] = tt_scores
+    df["tt_pass"] = tt_passes
+    df["vcp_ready"] = vcp_flags
+    return df
+
+
+def build_rs_history_rows(df_res: pd.DataFrame, snapshot_date_str: str):
+    """rs_history에는 정확한 기준일(date_ok == 1) 종목만 기록한다."""
+    rows = []
+    if df_res is None or df_res.empty or "date_ok" not in df_res.columns:
+        return rows
+    for _, r in df_res[df_res["date_ok"] == 1].iterrows():
+        rs_val = r.get("rs_score")
+        ind_val = r.get("industry_rs_score")
+        rows.append(
+            (
+                r["symbol"],
+                snapshot_date_str,
+                int(rs_val) if pd.notna(rs_val) else None,
+                int(ind_val) if pd.notna(ind_val) else None,
+            )
+        )
+    return rows
+
+
+REPO_RESULTS_OUT_COLS = [
+    "symbol",
+    "name",
+    "price",
+    "rs_score",
+    "industry_rs_score",
+    "smr_grade",
+    "ad_grade",
+    "adv_50",
+    "industry",
+    "price_date",
+    "date_ok",
+    "ma_50",
+    "ma_150",
+    "ma_200",
+    "ma_200_up",
+    "high_52w",
+    "low_52w",
+    "tt_score",
+    "tt_pass",
+    "atr_ratio",
+    "vol_dry_ratio",
+    "vcp_ready",
+]
 
 
 def calculate_technical_metrics():
@@ -395,6 +617,8 @@ def calculate_technical_metrics():
             if close.isna().iloc[-1] or volume.tail(50).isna().all():
                 continue
 
+            high = df_hist["High"].astype(float) if "High" in df_hist.columns else close
+            low = df_hist["Low"].astype(float) if "Low" in df_hist.columns else close
             current_price = float(close.iloc[-1])
             last_dt = pd.to_datetime(df_hist.index[-1]).date()
             last_dates.append(last_dt)
@@ -419,6 +643,21 @@ def calculate_technical_metrics():
             dist_vol = df_ad.loc[df_ad["Close"] < df_ad["PrevClose"], "ExcessVol"].sum()
             ad_ratio = float(accum_vol / (accum_vol + dist_vol + 1e-5))
 
+            # M10 + 미너비니 Trend Template + VCP 수축 지표
+            ma_50 = float(close.tail(50).mean())
+            ma_150 = float(close.tail(150).mean()) if len(close) >= 150 else np.nan
+            ma_200 = float(close.tail(200).mean()) if len(close) >= 200 else np.nan
+            ma_200_series = close.rolling(200).mean()
+            ma_200_up = 0
+            if len(close) >= 221:
+                prev_ma_200 = ma_200_series.iloc[-22]
+                if pd.notna(ma_200) and pd.notna(prev_ma_200):
+                    ma_200_up = int(float(ma_200) > float(prev_ma_200))
+            high_52w = float(high.tail(252).max()) if len(high) >= 252 else np.nan
+            low_52w = float(low.tail(252).min()) if len(low) >= 252 else np.nan
+            atr_ratio = compute_atr_ratio(high, low, close)
+            vol_dry_ratio = compute_volume_dry_ratio(volume)
+
             results.append(
                 {
                     "symbol": ticker,
@@ -429,6 +668,16 @@ def calculate_technical_metrics():
                     "adv_50": adv_50_val,
                     "industry": sector,
                     "last_date": last_dt,
+                    "price_date": last_dt.strftime("%Y-%m-%d"),
+                    "history_len": int(len(df_hist)),
+                    "ma_50": ma_50,
+                    "ma_150": ma_150,
+                    "ma_200": ma_200,
+                    "ma_200_up": ma_200_up,
+                    "high_52w": high_52w,
+                    "low_52w": low_52w,
+                    "atr_ratio": atr_ratio,
+                    "vol_dry_ratio": vol_dry_ratio,
                 }
             )
         except Exception:
@@ -442,54 +691,29 @@ def calculate_technical_metrics():
 
     df_res = pd.DataFrame(results)
 
-    # 공통 시장 기준일(최빈 최근 거래일)에서 7일 이상 뒤처진 종목 제외
+    # 공통 시장 기준일(최빈 최근 거래일)과의 차이 계산: 미래 날짜와 7일 초과 스테일 제외
     ref_date = pd.Series(last_dates).mode().iloc[0]
     ref_ts = pd.Timestamp(ref_date)
     last_ts = pd.to_datetime(df_res["last_date"])
-    stale_mask = (ref_ts - last_ts).dt.days <= 7
-    stale_removed = int((~stale_mask).sum())
+    day_diff = (ref_ts - last_ts).dt.days
+    fresh_window_mask = (day_diff >= 0) & (day_diff <= 7)
+    stale_removed = int((~fresh_window_mask).sum())
     if stale_removed > 0:
-        print(f"   ⚠️ 기준일({ref_date}) 불일치/오래된 종목 {stale_removed}개 제외")
-    df_res = df_res[stale_mask].copy()
+        print(f"   ⚠️ 기준일({ref_date}) 미래/7일 초과 오래된 종목 {stale_removed}개 제외")
+    df_res = df_res[fresh_window_mask].copy()
 
     if df_res.empty:
         conn.close()
         return pd.DataFrame()
 
     snapshot_date_str = ref_ts.strftime("%Y-%m-%d")
+    df_res = apply_cross_sectional_scores(df_res, snapshot_date_str)
+    # 중간 단계에서는 실제 등급 산출 전이므로 가짜 'C' 대신 N/A로 기록
+    df_res["smr_grade"] = "N/A"
 
-    df_res["rs_score"] = (
-        pd.qcut(df_res["raw_momentum"].rank(method="average"), q=99, labels=False, duplicates="drop")
-    )
-    # duplicates="drop" 방어: 1~99 범위로 정규화
-    pct_rs = df_res["raw_momentum"].rank(pct=True, method="average")
-    df_res["rs_score"] = (pct_rs * 98).round().astype(int).clip(1, 99)
+    df_res[REPO_RESULTS_OUT_COLS].to_sql("repo_results", conn, if_exists="replace", index=False)
 
-    ad_labels = ["E", "D", "C", "B", "A"]
-    pct_ad = df_res["ad_ratio"].rank(pct=True, method="average")
-    ad_idx = (pct_ad * 4.9999).astype(int).clip(0, 4)
-    df_res["ad_grade"] = ad_idx.map(lambda i: ad_labels[i])
-
-    df_res["industry_rs_score"] = _compute_industry_rs_scores(df_res, min_stocks=5)
-    df_res["smr_grade"] = "C"
-
-    out_cols = [
-        "symbol",
-        "name",
-        "price",
-        "rs_score",
-        "industry_rs_score",
-        "smr_grade",
-        "ad_grade",
-        "adv_50",
-        "industry",
-    ]
-    df_res[out_cols].to_sql("repo_results", conn, if_exists="replace", index=False)
-
-    rows_hist = [
-        (r["symbol"], snapshot_date_str, int(r["rs_score"]), int(r["industry_rs_score"]))
-        for _, r in df_res.iterrows()
-    ]
+    rows_hist = build_rs_history_rows(df_res, snapshot_date_str)
     conn.executemany(
         "INSERT OR REPLACE INTO rs_history (symbol, date, rs_score, industry_rs_score) VALUES (?, ?, ?, ?)",
         rows_hist,
@@ -499,7 +723,7 @@ def calculate_technical_metrics():
 
     print(
         f"✅ [2/4] 기술적 지표 저장 완료 ({snapshot_date_str}): "
-        f"{len(df_res)}종목 (스킵/오류 {fail_count}건)"
+        f"{len(df_res)}종목 (date_ok={int(df_res['date_ok'].sum())}, 스킵/오류 {fail_count}건)"
     )
     return df_res
 
@@ -524,19 +748,23 @@ def update_dart_financials(df_res: pd.DataFrame):
     targets_to_update = [t for t in targets if needs_financial_update(conn, t) is not None]
     print(f"   📊 전체 {len(targets)}종목 중 업데이트 대상: {len(targets_to_update)}개")
 
-    targets_to_update = targets_to_update[:100]
-    print(f"   🎯 오늘 수집 대상: {len(targets_to_update)}종목")
+    # 고정 앞 100개 대신 마지막 수집이 오래된 순(NULL/미수집 우선)으로 100종목씩 순환
+    targets_to_update = select_rotation_targets(conn, targets_to_update, limit=100)
+    print(f"   🎯 오늘 수집 대상(오래된 순 순환): {len(targets_to_update)}종목")
 
     updated, skipped, failed = 0, 0, 0
+    meta_ok = []
     for i, ticker in enumerate(targets_to_update):
         try:
             result = sync_symbol_financials(conn, dart, ticker)
             if result == "updated":
                 updated += 1
+                meta_ok.append(ticker)
                 if updated % 20 == 0:
                     conn.commit()
             elif result == "skip":
                 skipped += 1
+                meta_ok.append(ticker)
             else:
                 failed += 1
         except Exception:
@@ -548,7 +776,8 @@ def update_dart_financials(df_res: pd.DataFrame):
 
     conn.commit()
 
-    for ticker in targets_to_update:
+    # 성공/스킵 종목만 마지막 수집 시각을 갱신한다(실패 종목은 다음 실행에서 먼저 재시도).
+    for ticker in meta_ok:
         try:
             update_fetch_meta(conn, ticker)
         except Exception:
@@ -575,21 +804,10 @@ def apply_smr_grades(df_res: pd.DataFrame) -> pd.DataFrame:
 
     df_res = df_res.copy()
     df_res["symbol"] = df_res["symbol"].astype(str).str.zfill(6)
-    df_res["smr_grade"] = df_res["symbol"].map(grades).fillna("E")
+    df_res["smr_grade"] = df_res["symbol"].map(grades).fillna("N/A")
 
-    out_cols = [
-        "symbol",
-        "name",
-        "price",
-        "rs_score",
-        "industry_rs_score",
-        "smr_grade",
-        "ad_grade",
-        "adv_50",
-        "industry",
-    ]
     conn.execute("DELETE FROM repo_results")
-    df_res[out_cols].to_sql("repo_results", conn, if_exists="append", index=False)
+    df_res[REPO_RESULTS_OUT_COLS].to_sql("repo_results", conn, if_exists="append", index=False)
 
     conn.commit()
     conn.close()

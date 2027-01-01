@@ -16,6 +16,7 @@ from kr_financials import (
     init_financials_table,
     load_quarterly_df,
 )
+from market_rules import detect_follow_through_day, evaluate_distribution_days
 
 GRADES = ["A", "B", "C", "D", "E"]
 
@@ -334,9 +335,12 @@ def run_dashboard():
                     label = idx_labels.get(idx_code, idx_code)
                     sub_market = df_market[df_market['index_code'] == idx_code].sort_values('Date')
                     recent_25 = sub_market.tail(25)
-                    total_dist_days = int(recent_25['IsDistribution'].sum())
-                    total_acc_days = int(recent_25['IsAccumulation'].sum())
-                    total_stall_days = int(recent_25['IsStalling'].sum()) if 'IsStalling' in recent_25.columns else 0
+                    dist_res = evaluate_distribution_days(recent_25, lookback=25, threshold_pct=5.0)
+                    ftd_res = detect_follow_through_day(sub_market, lookback=25, min_day=4, min_pct=1.5)
+                    total_dist_days = dist_res["effective_count"]
+                    expired_days = dist_res["expired_count"]
+                    total_acc_days = dist_res["accumulation_count"]
+                    total_stall_days = dist_res["stalling_count"]
 
                     if total_dist_days >= 5:
                         risk_text = "🚨 위험 (고점경계 / 현금확대)"
@@ -348,10 +352,23 @@ def run_dashboard():
                         risk_text = "✅ 정상 (상승추세 유지)"
                         risk_color = "green"
 
+                    ftd_text = (
+                        f"{ftd_res['date']} (+{ftd_res['pct_change']:.2f}%, Day {ftd_res['day_number']})"
+                        if ftd_res["detected"]
+                        else "없음"
+                    )
                     st.markdown(f"**{label} 시장 상태:** :{risk_color}[{risk_text}]")
-                    st.metric(f"{label} 최근 25거래일 분산일(D-Day)", f"{total_dist_days}회", help="4~5회 이상 누적 시 현금 비중 확대 고려")
+                    st.metric(
+                        f"{label} 최근 25거래일 유효 분산일(D-Day)",
+                        f"{total_dist_days}회",
+                        help="4~5회 이상 누적 시 현금 비중 확대 고려 · 분산일 후 +5% 상승 시 조기 만료",
+                    )
                     st.metric(f"{label} 최근 25거래일 매집일(A-Day)", f"{total_acc_days}회")
-                    st.caption(f"{label} 스톨링(Stalling) {total_stall_days}회 · 기준일 {recent_25['Date'].iloc[-1].date()}")
+                    expired_note = f"만료 {expired_days}건 제외" if expired_days > 0 else "만료 0건"
+                    st.caption(
+                        f"{label} 스톨링(Stalling) {total_stall_days}회 · {expired_note} · "
+                        f"FTD {ftd_text} · 기준일 {recent_25['Date'].iloc[-1].date()}"
+                    )
             else:
                 st.warning("시장 수급 데이터가 없습니다. `kr_update_data.py`를 실행해주세요.")
             st.divider()
@@ -370,6 +387,8 @@ def run_dashboard():
             st.subheader("🛡️ 하방 지지 & 돌파 대기")
             use_ma50_filter = st.checkbox("50일 이동평균선 상회 (하방 지지)", value=False)
             use_high52w_filter = st.checkbox("52주 신고가 대비 -15% 이내 (돌파 임박)", value=False)
+            tt_only = st.checkbox("📈 Trend Template 통과만", value=False, key="tt_only")
+            vcp_only = st.checkbox("🌀 VCP 수축 후보만", value=False, key="vcp_only")
 
         mask = (
             (df["price"] >= min_p)
@@ -385,17 +404,23 @@ def run_dashboard():
             mask = mask & (df["price"] >= df["ma_50"])
         if use_high52w_filter and "high_52w" in df.columns:
             mask = mask & (df["price"] >= df["high_52w"] * 0.85)
+        if tt_only and "tt_pass" in df.columns:
+            mask = mask & (pd.to_numeric(df["tt_pass"], errors="coerce").fillna(0) == 1)
+        if vcp_only and "vcp_ready" in df.columns:
+            mask = mask & (pd.to_numeric(df["vcp_ready"], errors="coerce").fillna(0) == 1)
 
         f_df = df[mask].sort_values("rs_score", ascending=False).copy()
         display_df = f_df.copy()
         display_df["adv_50"] = display_df["adv_50"].apply(format_adv)
-        display_df = display_df[
-            [
-                "symbol", "name", "price", "rs_score", "industry_rs_score",
-                "smr_grade", "ad_grade", "adv_50", "industry",
-            ]
+        display_base_cols = [
+            "symbol", "name", "price", "rs_score", "industry_rs_score",
+            "smr_grade", "ad_grade", "adv_50", "industry",
         ]
-        display_df.rename(
+        extra_cols = [
+            c for c in ["tt_score", "tt_pass", "vcp_ready", "atr_ratio", "vol_dry_ratio"]
+            if c in display_df.columns
+        ]
+        display_df = display_df[display_base_cols + extra_cols].rename(
             columns={
                 "symbol": "종목코드",
                 "name": "종목명",
@@ -406,8 +431,12 @@ def run_dashboard():
                 "smr_grade": "SMR",
                 "ad_grade": "AD등급",
                 "industry": "섹터",
-            },
-            inplace=True,
+                "tt_score": "TT점수(0~7)",
+                "tt_pass": "TT통과",
+                "vcp_ready": "VCP",
+                "atr_ratio": "ATR수축비",
+                "vol_dry_ratio": "거래량마름비",
+            }
         )
 
         if is_mobile:
