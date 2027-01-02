@@ -899,3 +899,216 @@ def test_no_naver_fallback_after_results_already_collected(tmp_path, monkeypatch
     assert fdr_calls == codes
     assert naver_calls == []
     assert sorted(out["symbol"].tolist()) == [codes[0], codes[-1]]
+
+
+# ---------------- 업종 캐시 폴백 (KIND 403 업종 붕괴 회귀 방지) -------------
+def _seed_repo_results_industry(db_path, mapping):
+    conn = sqlite3.connect(str(db_path))
+    conn.executemany(
+        "INSERT OR REPLACE INTO repo_results (symbol, industry) VALUES (?, ?)",
+        [(s, ind) for s, ind in mapping.items()],
+    )
+    conn.commit()
+    conn.close()
+
+
+def _prep_industry_env(tmp_path, monkeypatch, codes, cache_mapping):
+    db_path = tmp_path / "kr_test.db"
+    monkeypatch.setattr(ru, "DB_NAME", str(db_path))
+    ru.init_database()
+    if cache_mapping:
+        _seed_repo_results_industry(db_path, cache_mapping)
+    krx = pd.DataFrame(
+        [{"Code": c, "Name": f"종목{i}", "Market": "KOSPI"} for i, c in enumerate(codes)]
+    )
+    monkeypatch.setattr(ru.fdr, "StockListing", lambda *a, **k: krx.copy())
+    monkeypatch.setattr(ru.requests, "Session", lambda *a, **k: _FakeSession())
+    return db_path
+
+
+class _FakeKindResp:
+    def __init__(self, text):
+        self.text = text
+
+    def raise_for_status(self):
+        return None
+
+
+def test_kind_403_keeps_db_industry_cache_and_industry_rs_not_all_99(tmp_path, monkeypatch, capsys):
+    # 3개 업종 × 5종목 = 15종목. 업종별 추세를 다르게 해 업종 평균 RS가 갈리게 한다.
+    groups = {
+        "소프트웨어 개발 및 공급업": [f"{i:06d}" for i in range(1, 6)],
+        "의약품 제조업": [f"{i:06d}" for i in range(6, 11)],
+        "항공 여객 운송업": [f"{i:06d}" for i in range(11, 16)],
+    }
+    cache_mapping = {code: ind for ind, codes in groups.items() for code in codes}
+    all_codes = list(cache_mapping.keys())
+    db_path = _prep_industry_env(tmp_path, monkeypatch, all_codes, cache_mapping)
+
+    # KIND 403 차단
+    def kind_403(*a, **k):
+        raise requests.exceptions.HTTPError("403 Client Error")
+
+    monkeypatch.setattr(ru.requests, "get", kind_403)
+
+    history_by_ind = {
+        "소프트웨어 개발 및 공급업": _naver_history(base_start=60.0, base_end=220.0),
+        "의약품 제조업": _naver_history(base_start=80.0, base_end=140.0),
+        "항공 여객 운송업": _naver_history(base_start=160.0, base_end=110.0),
+    }
+    monkeypatch.setattr(
+        ru.fdr, "DataReader", lambda ticker, start=None, end=None: history_by_ind[cache_mapping[ticker]].copy()
+    )
+
+    out = ru.calculate_technical_metrics()
+    printed = capsys.readouterr().out
+
+    assert (
+        "⚠️ KIND 업종 매핑 실패 → 기존 DB 업종 캐시 15종목 유지 (기타업종 덮어쓰기 방지)"
+    ) in printed
+    # 전 종목이 '기타업종'으로 덮어씌워지지 않고 캐시 업종이 그대로 유지된다
+    got = out.set_index("symbol")["industry"].to_dict()
+    assert got == cache_mapping
+    assert (out["industry"] != "기타업종").all()
+
+    # industry_rs_score가 전부 99(또는 단일값)로 뭉개지지 않고 업종별로 분산 산출된다
+    ind_scores = out["industry_rs_score"]
+    assert ind_scores.notna().all()
+    assert ind_scores.nunique() >= 2
+    assert ind_scores.max() == 99
+    assert ind_scores.min() < 99
+    by_ind = out.groupby("industry")["industry_rs_score"].first().to_dict()
+    assert by_ind["소프트웨어 개발 및 공급업"] == 99
+    assert (
+        by_ind["소프트웨어 개발 및 공급업"]
+        > by_ind["의약품 제조업"]
+        > by_ind["항공 여객 운송업"]
+    )
+
+    # repo_results 저장값과 rs_history(2026-12-30) industry_rs도 같은 정상값으로 기록된다
+    conn = sqlite3.connect(str(db_path))
+    stored = dict(conn.execute("SELECT symbol, industry FROM repo_results").fetchall())
+    assert stored == cache_mapping
+    hist_ind = [
+        r[0]
+        for r in conn.execute(
+            "SELECT industry_rs_score FROM rs_history WHERE date='2026-12-30'"
+        ).fetchall()
+    ]
+    conn.close()
+    assert len(hist_ind) == 15
+    assert all(v is not None for v in hist_ind)
+    assert len(set(hist_ind)) >= 2 and max(hist_ind) == 99 and min(hist_ind) < 99
+
+
+def test_kind_success_takes_precedence_and_fills_missing_from_db_cache(tmp_path, monkeypatch, capsys):
+    codes = [f"{i:06d}" for i in range(1, 11)]  # 10종목
+    cache_mapping = {
+        c: ("캐시업종A" if i % 2 == 0 else "캐시업종B") for i, c in enumerate(codes)
+    }
+    _prep_industry_env(tmp_path, monkeypatch, codes, cache_mapping)
+
+    # KIND가 앞 8종목만 응답(나중 2종목 누락)
+    rows_html = "".join(
+        f"<tr><td>{c}</td><td>회사{c}</td><td>KIND업종{'A' if i % 2 == 0 else 'B'}</td></tr>"
+        for i, c in enumerate(codes[:8])
+    )
+    html = f"<table><tr><th>종목코드</th><th>회사명</th><th>업종</th></tr>{rows_html}</table>"
+    monkeypatch.setattr(ru.requests, "get", lambda *a, **k: _FakeKindResp(html))
+
+    history = _naver_history()
+    monkeypatch.setattr(ru.fdr, "DataReader", lambda *a, **k: history.copy())
+
+    out = ru.calculate_technical_metrics()
+    printed = capsys.readouterr().out
+
+    assert "✅ KIND 업종 매핑 완료: 8종목" in printed
+    assert "KIND 누락 2종목은 기존 DB 업종 캐시로 보완" in printed
+    got = out.set_index("symbol")["industry"].to_dict()
+    for i, c in enumerate(codes[:8]):
+        # KIND 정상 응답이 우선한다 (캐시 != KIND 응답)
+        assert got[c] == f"KIND업종{'A' if i % 2 == 0 else 'B'}"
+    for c in codes[8:]:
+        # KIND가 비운 칸만 기존 DB 유효 업종으로 보완된다
+        assert got[c] == cache_mapping[c]
+
+
+def test_kind_tiny_valid_mapping_is_treated_as_failure_and_cache_is_used(tmp_path, monkeypatch, capsys):
+    codes = [f"{i:06d}" for i in range(1, 11)]
+    cache_mapping = {
+        c: ("캐시업종A" if i < 5 else "캐시업종B") for i, c in enumerate(codes)
+    }
+    _prep_industry_env(tmp_path, monkeypatch, codes, cache_mapping)
+
+    # KIND 페이지가 파싱은 되지만 유효 업종이 1종목뿐(기준 5종목 미달) → 실패로 간주
+    html = (
+        "<table><tr><th>종목코드</th><th>회사명</th><th>업종</th></tr>"
+        "<tr><td>000001</td><td>회사000001</td><td>차단페이지업종</td></tr></table>"
+    )
+    monkeypatch.setattr(ru.requests, "get", lambda *a, **k: _FakeKindResp(html))
+    history = _naver_history()
+    monkeypatch.setattr(ru.fdr, "DataReader", lambda *a, **k: history.copy())
+
+    out = ru.calculate_technical_metrics()
+    printed = capsys.readouterr().out
+
+    assert "기존 DB 업종 캐시 10종목 유지 (기타업종 덮어쓰기 방지)" in printed
+    assert out.set_index("symbol")["industry"].to_dict() == cache_mapping
+
+
+def test_kind_failure_without_db_cache_leaves_industry_rs_null_not_all_99(tmp_path, monkeypatch, capsys):
+    codes = [f"{i:06d}" for i in range(1, 8)]  # 7종목, DB 캐시 없음
+    db_path, _ = _prep_metrics_env(tmp_path, monkeypatch, codes)
+    history = _naver_history()
+    monkeypatch.setattr(ru.fdr, "DataReader", lambda *a, **k: history.copy())
+
+    out = ru.calculate_technical_metrics()
+    printed = capsys.readouterr().out
+
+    assert "기존 DB 업종 캐시 부족" in printed
+    assert (out["industry"] == "기타업종").all()
+    # 업종 정보가 전부 기타업종이어도 전 종목 99로 뭉개지 않고 NULL로 둔다
+    assert out["industry_rs_score"].isna().all()
+    conn = sqlite3.connect(str(db_path))
+    hist_ind = [
+        r[0]
+        for r in conn.execute(
+            "SELECT industry_rs_score FROM rs_history WHERE date='2026-12-30'"
+        ).fetchall()
+    ]
+    conn.close()
+    assert len(hist_ind) == 7
+    assert all(v is None for v in hist_ind)
+
+
+def test_compute_industry_rs_scores_excludes_other_industry_bucket():
+    # 전 종목이 기타업종으로 쏠려도 전부 99가 되지 않고 전부 NaN
+    df_all = pd.DataFrame(
+        [
+            {"symbol": f"A{i}", "industry": "기타업종", "rs_score": 10 + i, "date_ok": 1}
+            for i in range(20)
+        ]
+    )
+    scores = ru._compute_industry_rs_scores(df_all, min_stocks=5)
+    assert scores.isna().all()
+    assert (scores.fillna(-1) == 99).sum() == 0
+
+    # 실제 업종은 정상 채점, 기타업종/빈값/NULL은 NaN
+    rows = []
+    for i in range(5):
+        rows.append(
+            {"symbol": f"P{i}", "industry": "반도체 제조업", "rs_score": 80 + i, "date_ok": 1}
+        )
+    for i in range(5):
+        rows.append({"symbol": f"Q{i}", "industry": "은행업", "rs_score": 40 + i, "date_ok": 1})
+    rows += [
+        {"symbol": "O1", "industry": "기타업종", "rs_score": 95, "date_ok": 1},
+        {"symbol": "O2", "industry": "", "rs_score": 95, "date_ok": 1},
+        {"symbol": "O3", "industry": None, "rs_score": 95, "date_ok": 1},
+    ]
+    df = pd.DataFrame(rows)
+    scores = ru._compute_industry_rs_scores(df, min_stocks=5)
+    assert scores.loc[df["industry"] == "반도체 제조업"].notna().all()
+    assert scores.loc[df["industry"] == "은행업"].notna().all()
+    assert scores.loc[df["symbol"].isin(["O1", "O2", "O3"])].isna().all()
+    assert scores.max() == 99 and scores.min() < 99

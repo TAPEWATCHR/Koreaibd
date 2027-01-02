@@ -81,6 +81,43 @@ NAVER_FETCH_TIMEOUT = 10
 # fdr.DataReader가 초반에 연속 몇 종목 실패하면 실행 전체를 네이버 폴백으로 전환할지
 FDR_CONSECUTIVE_FAIL_LIMIT = 5
 
+# 업종 매핑 보호: KIND가 차단(403 등)돼도 직전 DB 업종 캐시를 유지해 '기타업종' 덮어쓰기를 막는다.
+INVALID_INDUSTRY_LABELS = {"", "기타업종", "none", "nan", "null"}
+DEFAULT_INDUSTRY_LABEL = "기타업종"
+# KIND/DB 캐시의 유효 업종 매핑이 후보 종목의 이 비율 미만이면 "충분하지 않음"으로 본다.
+MIN_VALID_INDUSTRY_RATIO = 0.5
+
+
+def _valid_industry_mask(series: pd.Series) -> pd.Series:
+    """실제 업종 라벨만 True ('기타업종'/빈값/NULL 제외)."""
+    s = series.astype("object")
+    cleaned = s.where(s.notna(), "").astype(str).str.strip()
+    return ~cleaned.str.lower().isin(INVALID_INDUSTRY_LABELS)
+
+
+def _min_valid_industry_count(n_total: int) -> int:
+    """유효 업종 매핑이 '충분'하다고 볼 최소 종목 수 (후보의 절반, 최소 1)."""
+    if n_total <= 0:
+        return 1
+    return max(1, int(np.ceil(n_total * MIN_VALID_INDUSTRY_RATIO)))
+
+
+def _load_db_industry_cache(conn) -> dict:
+    """기존 DB repo_results에 저장된 symbol -> industry 캐시 (유효 업종만)."""
+    try:
+        df_cache = pd.read_sql("SELECT symbol, industry FROM repo_results", conn)
+    except Exception:
+        return {}
+    if df_cache.empty or "industry" not in df_cache.columns:
+        return {}
+    df_cache["symbol"] = df_cache["symbol"].astype(str).str.strip().str.zfill(6)
+    mask = _valid_industry_mask(df_cache["industry"])
+    if not mask.any():
+        return {}
+    valid = df_cache.loc[mask].copy()
+    valid["industry"] = valid["industry"].astype(str).str.strip()
+    return valid.drop_duplicates("symbol", keep="last").set_index("symbol")["industry"].to_dict()
+
 
 def _fetch_naver_chart_xml(ticker: str, count: int = 420, session: requests.Session = None) -> str:
     """네이버 금융 fchart 일봉 XML을 EUC-KR로 디코딩해 반환한다(일시 오류 시 1회 재시도)."""
@@ -414,6 +451,8 @@ def _compute_industry_rs_scores(df_res: pd.DataFrame, min_stocks: int = 5) -> pd
     if "date_ok" in df_res.columns:
         work = df_res[df_res["date_ok"] == 1]
     work = work[work["rs_score"].notna()]
+    # '기타업종'/빈값/NULL은 업종 집계에서 제외한다(전 종목이 기타업종으로 쏠릴 때 전부 99가 되는 것 방지)
+    work = work[_valid_industry_mask(work["industry"])]
     if work.empty:
         return out
 
@@ -647,6 +686,20 @@ def calculate_technical_metrics():
     t_col = "Code" if "Code" in df_krx.columns else "Symbol"
     n_col = "Name" if "Name" in df_krx.columns else "CodeName"
 
+    # 후보 종목 수(시장 필터 기준) — 업종 매핑이 "충분"한지 판정하는 분모
+    universe_mask = pd.Series(True, index=df_krx.index)
+    if "Market" in df_krx.columns:
+        universe_mask = df_krx["Market"].isin(["KOSPI", "KOSDAQ"])
+    n_universe = int(universe_mask.sum()) or len(df_krx)
+    min_valid = _min_valid_industry_count(n_universe)
+
+    symbols_z = df_krx[t_col].astype(str).str.strip().str.zfill(6)
+    # KIND 호출 전에 직전 DB의 업종 캐시를 읽어 둔다(repo_results는 아래에서 replace로 다시 쓰임)
+    db_industry_cache = _load_db_industry_cache(conn)
+
+    kind_sector = pd.Series(np.nan, index=df_krx.index, dtype=object)
+    kind_error = None
+    n_kind_valid = 0
     try:
         kind_url = "http://kind.krx.co.kr/corpgeneral/corpList.do?method=download"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -655,11 +708,46 @@ def calculate_technical_metrics():
         df_kind = pd.read_html(io.StringIO(res.text), header=0)[0]
         df_kind["종목코드"] = df_kind["종목코드"].astype(str).str.zfill(6)
         sector_map = df_kind.set_index("종목코드")["업종"].to_dict()
-        df_krx["Sector"] = df_krx[t_col].astype(str).str.zfill(6).map(sector_map)
-        print(f"   ✅ KIND 업종 매핑 완료 (유효: {df_krx['Sector'].notna().sum()}개)")
+        kind_sector = symbols_z.map(sector_map)
+        n_kind_valid = int(_valid_industry_mask(kind_sector[universe_mask]).sum())
+        # 차단/오류 페이지가 파싱돼 유효 매핑이 극소수인 경우도 실패로 취급한다
+        if n_kind_valid < min_valid:
+            raise RuntimeError(f"유효 업종 매핑 {n_kind_valid}종목 < 최소 기준 {min_valid}종목")
     except Exception as e:
-        print(f"⚠️ KIND 업종 정보 매핑 실패 ({e}), 기본값 사용.")
-        df_krx["Sector"] = "기타업종"
+        kind_error = e
+        kind_sector = pd.Series(np.nan, index=df_krx.index, dtype=object)
+
+    if kind_error is None:
+        # KIND 정상 응답이 우선. 일부 누락 종목만 기존 DB의 유효 업종으로 보완한다.
+        df_krx["Sector"] = kind_sector
+        missing_mask = ~_valid_industry_mask(df_krx["Sector"])
+        filled = 0
+        if missing_mask.any() and db_industry_cache:
+            cache_fill = symbols_z[missing_mask].map(db_industry_cache)
+            filled = int(_valid_industry_mask(cache_fill).sum())
+            if filled:
+                df_krx.loc[missing_mask, "Sector"] = cache_fill
+        print(f"   ✅ KIND 업종 매핑 완료: {n_kind_valid}종목")
+        if filled:
+            print(f"   ↳ KIND 누락 {filled}종목은 기존 DB 업종 캐시로 보완")
+    else:
+        # KIND 실패(403 등): '기타업종'으로 덮어쓰지 않고 기존 DB 업종 캐시로 폴백한다.
+        if db_industry_cache:
+            cache_sector = symbols_z.map(db_industry_cache)
+        else:
+            cache_sector = pd.Series(np.nan, index=df_krx.index, dtype=object)
+        n_cache = int(_valid_industry_mask(cache_sector[universe_mask]).sum())
+        if n_cache >= min_valid:
+            df_krx["Sector"] = cache_sector
+            print(
+                f"⚠️ KIND 업종 매핑 실패 → 기존 DB 업종 캐시 {n_cache}종목 유지 (기타업종 덮어쓰기 방지)"
+            )
+        else:
+            df_krx["Sector"] = DEFAULT_INDUSTRY_LABEL
+            print(
+                f"⚠️ KIND 업종 매핑 실패 ({kind_error}) → 기존 DB 업종 캐시 부족 "
+                f"({n_cache}종목 < {min_valid}종목), 기본값 사용."
+            )
 
     if "Market" in df_krx.columns:
         df_krx = df_krx[df_krx["Market"].isin(["KOSPI", "KOSDAQ"])].copy()
@@ -667,7 +755,7 @@ def calculate_technical_metrics():
     df_krx[t_col] = df_krx[t_col].astype(str).str.strip().str.zfill(6)
     df_krx = df_krx[df_krx[t_col].str.match(r"^\d{6}$")].copy()
     df_krx = df_krx[df_krx.apply(lambda r: _is_common_stock(r.get(n_col, ""), r), axis=1)].copy()
-    df_krx["Sector"] = df_krx["Sector"].fillna("기타업종")
+    df_krx["Sector"] = df_krx["Sector"].fillna(DEFAULT_INDUSTRY_LABEL)
 
     print(f"총 {len(df_krx)}개 보통주 종목의 기술적 지표 연산을 시작합니다.")
 
